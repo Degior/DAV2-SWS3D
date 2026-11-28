@@ -4,18 +4,13 @@
 
 ## Код и веса
 
-Если ветка опубликована в GitHub, выполните на login-узле:
+Откройте ветку в существующем клоне на login-узле.
 
 ```bash
-git clone --branch dinov3-ddp-berhu --single-branch \
-    https://github.com/Degior/Depth-Anything-V2.git Depth-Anything-V2-dinov3
-```
-
-Из Git bundle, скопированного на сервер, та же ветка клонируется так:
-
-```bash
-git clone --branch dinov3-ddp-berhu \
-    "$HOME/dinov3-ddp-berhu.bundle" Depth-Anything-V2-dinov3
+cd /misc/home6/s0032/DAV2-SWS3D
+git fetch origin
+git switch dinov3-ddp-berhu
+git pull --ff-only origin dinov3-ddp-berhu
 ```
 
 Клонируйте код Meta в каталог, доступный вычислительным узлам. Используйте Python 3.10+ и CUDA-сборку PyTorch 2.7.1+ с совместимым torchvision.
@@ -23,7 +18,6 @@ git clone --branch dinov3-ddp-berhu \
 ```bash
 git clone https://github.com/facebookresearch/dinov3.git "$HOME/dinov3-meta"
 export DINOV3_REPO="$HOME/dinov3-meta"
-cd Depth-Anything-V2-dinov3
 
 # Укажите Python из CUDA-окружения кластера.
 export PYTHON_BIN=/absolute/path/to/depth/bin/python
@@ -46,31 +40,29 @@ git -C "$DINOV3_REPO" rev-parse HEAD
 
 ## Обучение US3D
 
-Из корня репозитория задайте абсолютные пути к весам и существующим сплитам. Первые два поля строки сплита содержат пути к RGB TIFF и AGL TIFF. Для сравнения с прошлыми экспериментами используйте те же `train_fold5.txt` и `val_fold5.txt`.
+Запускайте из корня репозитория. По умолчанию скрипт берёт `train_fold5.txt` и `val_fold5.txt` из `metric_depth/dataset/splits/us3d`. Для других путей задайте `TRAIN_SPLIT` и `VAL_SPLIT`. Первые два поля строки сплита содержат пути к RGB TIFF и AGL TIFF.
 
 ```bash
 export WEIGHTS="$HOME/checkpoints/dinov3_vitl16_pretrain_sat493m-eadcf0ff.pth"
-export TRAIN_SPLIT=/absolute/path/to/train_fold5.txt
-export VAL_SPLIT=/absolute/path/to/val_fold5.txt
-export RUN_DIR="$PWD/metric_depth/exp/us3d_dinov3_sat493m_$(date +%Y%m%d_%H%M%S)"
-test -s "$WEIGHTS" && test -s "$TRAIN_SPLIT" && test -s "$VAL_SPLIT"
+test -s "$WEIGHTS"
 ```
 
 Для проверки сделайте два шага обучения и валидацию на четырёх сценах. Скрипт запросит одну A100 в секции `hiperf`.
 
 ```bash
 smoke_dir=$(mktemp -d "$PWD/metric_depth/dinov3_smoke_XXXXXX")
-awk 'NF && $1 !~ /^#/ { print; if (++n == 4) exit }' "$VAL_SPLIT" > "$smoke_dir/val.txt"
-RUN_DIR="$smoke_dir" VAL_SPLIT="$smoke_dir/val.txt" BATCH_SIZE=1 \
-    sbatch --time=00:30:00 metric_depth/train_dinov3.sbatch \
-    --pretrained-from "$WEIGHTS" --train-steps 2
+awk 'NF && $1 !~ /^#/ { print; if (++n == 4) exit }' \
+    "${VAL_SPLIT:-metric_depth/dataset/splits/us3d/val_fold5.txt}" > "$smoke_dir/val.txt"
+RUN_DIR="$smoke_dir" VAL_SPLIT="$smoke_dir/val.txt" BATCH_SIZE=1 NUM_WORKERS=2 \
+    sbatch --gres=gpu:a100:1 --cpus-per-task=4 --mem=24G --time=00:30:00 \
+    metric_depth/train_dinov3.sbatch --pretrained-from "$WEIGHTS" --train-steps 2
 ```
 
-Полное обучение на четырёх A100 на одном узле. `BATCH_SIZE` задаёт батч на GPU и по умолчанию равен 2.
+Полное обучение запрашивает четыре A100 и 48 CPU на одном узле. По умолчанию используются `BATCH_SIZE=2` и `NUM_WORKERS=8` на GPU.
 
 ```bash
-sbatch --gres=gpu:a100:4 --cpus-per-task=12 --mem=80G --time=12:00:00 \
-    metric_depth/train_dinov3.sbatch --pretrained-from "$WEIGHTS"
+sbatch metric_depth/train_dinov3.sbatch --pretrained-from "$WEIGHTS" \
+    --height-activation softplus --lr 5e-7
 ```
 
 Секцию, тип GPU и лимит времени можно переопределить при вызове `sbatch`. `torchrun` запускает один процесс на каждую видимую GPU. `sbatch` возвращает номер задачи, а лог появляется в корне клона.
@@ -81,7 +73,7 @@ squeue -j "$JOB_ID"
 tail -f "slurm-dinov3-${JOB_ID}.out"
 ```
 
-Результаты пишутся в `$RUN_DIR/latest.pth` и `$RUN_DIR/best.pth`. Для продолжения обычного запуска передайте `--resume "$RUN_DIR/latest.pth"` вместо `--pretrained-from`, сохраните датасет и параметры обучения и задайте новое общее число эпох, например `EPOCHS=60`. При продолжении внутри эпохи сохраните число GPU и размер батча.
+По умолчанию чекпоинты `latest.pth` и `best.pth` сохраняются в `metric_depth/exp/us3d_dinov3_sat_528_<job_id>`. Для продолжения задайте `RUN_DIR` этой папкой, передайте `--resume "$RUN_DIR/latest.pth"` вместо `--pretrained-from` и задайте новое общее число эпох, например `EPOCHS=60`. При продолжении внутри эпохи сохраните число GPU и размер батча.
 
 Для запуска с L1-AGL используйте JSON статистики, рассчитанный для вашего тренировочного сплита, и добавьте следующие параметры к команде `sbatch` после пути к скрипту.
 
