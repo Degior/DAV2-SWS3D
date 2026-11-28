@@ -48,8 +48,7 @@ def build_encoder(encoder):
         if error.name != 'dinov3':
             raise
         raise RuntimeError(
-            'Add the official facebookresearch/dinov3 checkout to PYTHONPATH. '
-            'See metric_depth/DINOV3_SLURM.md.'
+            'Add the official facebookresearch/dinov3 checkout to PYTHONPATH.'
         ) from error
 
     size, entrypoint = DINOV3_ENCODERS[encoder]
