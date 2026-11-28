@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.transforms import Compose
 
-from .backbone import DINOV3_ENCODERS, SATELLITE_ENCODER, build_encoder
+from .backbone import DINOV3_ENCODERS, SATELLITE_ENCODER, build_encoder, default_image_size
 from .util.blocks import FeatureFusionBlock, _make_scratch
 from .util.transform import Resize, NormalizeImage, PrepareForNet
 
@@ -232,7 +232,7 @@ class DepthAnythingV2(nn.Module):
         return self._height(depth)
 
     @torch.no_grad()
-    def infer_image(self, raw_image, input_size=518):
+    def infer_image(self, raw_image, input_size=None):
         image, (h, w) = self.image2tensor(raw_image, input_size)
 
         output = self.forward(image)
@@ -242,14 +242,16 @@ class DepthAnythingV2(nn.Module):
 
         return depth.cpu().numpy()
 
-    def image2tensor(self, raw_image, input_size=518):
+    def image2tensor(self, raw_image, input_size=None):
+        if input_size is None:
+            input_size = default_image_size(self.encoder)
         transform = Compose([
             Resize(
                 width=input_size,
                 height=input_size,
                 resize_target=False,
                 keep_aspect_ratio=True,
-                ensure_multiple_of=14,
+                ensure_multiple_of=self.patch_size,
                 resize_method='lower_bound',
                 image_interpolation_method=cv2.INTER_CUBIC,
             ),

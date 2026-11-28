@@ -30,5 +30,5 @@ exec "${PYTHON_BIN:-python}" -u -m torch.distributed.run \
     --train-split "$TRAIN_SPLIT" --val-split "$VAL_SPLIT" \
     --save-path "$RUN_DIR" --epochs "${EPOCHS:-40}" \
     --bs "${BATCH_SIZE:-2}" --num-workers "${NUM_WORKERS:-2}" \
-    --img-size 518 --val-img-size 518 --val-tile-overlap 126 --val-tile-batch-size 1 \
+    --val-tile-overlap 126 --val-tile-batch-size 1 \
     "$@"

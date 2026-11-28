@@ -26,7 +26,8 @@ from depth_anything_v2.dpt import (
     DepthAnythingV2, DepthAnythingV2MagScale, DepthAnythingV2withHeads, checkpoint_height_activation,
 )
 from depth_anything_v2.backbone import (
-    DINOV3_ENCODERS, MODEL_CONFIGS, resolve_attention_backend, set_model_attention_backend,
+    DINOV3_ENCODERS, MODEL_CONFIGS, default_image_size, resolve_attention_backend,
+    set_model_attention_backend, valid_native_size,
 )
 from prepare_agl_city_stats import us3d_city, validate_agl_city_stats
 from util.dist_helper import setup_distributed
@@ -44,7 +45,8 @@ parser.add_argument('--dataset', default='us3d', choices=['us3d', 'us3dwh'])
 parser.add_argument('--train-split', default='dataset/splits/us3d/train.txt')
 parser.add_argument('--val-split', default='dataset/splits/us3d/val.txt')
 parser.add_argument('--freeze-backbone', action='store_true')
-parser.add_argument('--img-size', default=518, type=int)
+parser.add_argument('--img-size', type=int,
+                    help='Crop size in pixels; defaults to the checkpoint size, or 518 for DINOv2 / 528 for DINOv3')
 parser.add_argument('--sampling-mode', choices=['resize', 'native'],
                     help='Fresh US3D training uses native crops; resume inherits the checkpoint mode')
 parser.add_argument('--height-crop-prob', type=float,
@@ -238,6 +240,8 @@ def main():
     if saved_encoder is not None and args.encoder not in (None, saved_encoder):
         parser.error('--encoder must match the resumed checkpoint')
     args.encoder = args.encoder or saved_encoder or 'vitl'
+    if args.img_size is None:
+        args.img_size = saved_args.get('img_size', default_image_size(args.encoder))
     if args.encoder in DINOV3_ENCODERS and not (args.resume or args.pretrained_from):
         parser.error('Fresh DINOv3 training requires --pretrained-from with the official backbone .pth')
     if args.train_steps is None:
@@ -349,10 +353,10 @@ def main():
     if args.sampling_mode == 'native':
         if args.dataset != 'us3d':
             parser.error('Native crops currently require --dataset us3d')
-        if args.img_size < 14 or args.img_size % 14:
-            parser.error('--img-size must be a positive multiple of 14 for native crops')
-        if args.val_img_size < 14 or args.val_img_size % 14:
-            parser.error('--val-img-size must be a positive multiple of 14 for native tiles')
+        if not valid_native_size(args.img_size, args.encoder):
+            parser.error('--img-size must match the encoder patch size for native crops')
+        if not valid_native_size(args.val_img_size, args.encoder):
+            parser.error('--val-img-size must match the encoder patch size for native tiles')
         if not 0 <= args.val_tile_overlap < args.val_img_size:
             parser.error('--val-tile-overlap must be between 0 and --val-img-size - 1')
     validation_inference = {'sampling_mode': args.sampling_mode, 'img_size': args.val_img_size}
@@ -517,7 +521,7 @@ def main():
         )
         saved_validation_inference = resume_checkpoint.get('validation_inference', {
             'sampling_mode': saved_args.get('sampling_mode', 'resize'),
-            'img_size': saved_args.get('img_size', 518),
+            'img_size': saved_args.get('img_size', default_image_size(args.encoder)),
         })
         agl_config_changed = args.height_loss == 'l1-agl' and (
             saved_args.get('height_loss') != args.height_loss

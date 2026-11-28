@@ -1,6 +1,8 @@
 import torch
 import torch.nn.functional as F
 
+from depth_anything_v2.backbone import default_image_size, valid_native_size
+
 
 def tile_starts(length, tile_size, step):
     if length <= tile_size:
@@ -12,11 +14,14 @@ def tile_starts(length, tile_size, step):
 
 
 @torch.no_grad()
-def predict_height_tiled(model, image, tile_size=518, overlap=126, batch_size=1, *, return_mag_scale=False):
+def predict_height_tiled(model, image, tile_size=None, overlap=126, batch_size=1, *, return_mag_scale=False):
     if image.ndim != 4 or image.shape[0] != 1:
         raise ValueError('Tiled inference expects one NCHW image')
-    if tile_size < 14 or tile_size % 14:
-        raise ValueError('tile_size must be a positive multiple of 14')
+    encoder = getattr(model, 'encoder', None)
+    if tile_size is None:
+        tile_size = default_image_size(encoder)
+    if not valid_native_size(tile_size, encoder):
+        raise ValueError('tile_size must match the encoder patch size')
     if not 0 <= overlap < tile_size:
         raise ValueError('overlap must be between 0 and tile_size - 1')
     if batch_size < 1:

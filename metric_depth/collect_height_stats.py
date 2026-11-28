@@ -13,7 +13,9 @@ from torch.utils.data import DataLoader, Subset
 
 from dataset.us3d import US3D
 from depth_anything_v2.dpt import checkpoint_height_activation, height_model_class
-from depth_anything_v2.backbone import MODEL_CONFIGS, resolve_attention_backend, set_model_attention_backend
+from depth_anything_v2.backbone import (
+    MODEL_CONFIGS, default_image_size, resolve_attention_backend, set_model_attention_backend, valid_native_size,
+)
 from run import extract_model_state
 from util.inference import predict_height_tiled, tile_starts
 from util.metric import eval_depth
@@ -125,15 +127,15 @@ def checkpoint_config(checkpoint):
     config = {
         'encoder': encoder,
         'sampling_mode': mode,
-        'img_size': saved.get('val_img_size', saved.get('img_size', 518)),
+        'img_size': saved.get('val_img_size', saved.get('img_size', default_image_size(encoder))),
         'val_tile_overlap': saved.get('val_tile_overlap', 126),
         'max_depth': saved.get('max_depth', 250.0),
         'height_activation': checkpoint_height_activation(checkpoint),
         'attention_backend': resolve_attention_backend(encoder, saved.get('attention_backend')),
     }
     if mode == 'native':
-        if config['img_size'] < 14 or config['img_size'] % 14:
-            raise ValueError('Native tile size must be a positive multiple of 14')
+        if not valid_native_size(config['img_size'], encoder):
+            raise ValueError('Native tile size must match the encoder patch size')
         if not 0 <= config['val_tile_overlap'] < config['img_size']:
             raise ValueError('Invalid checkpoint tile overlap')
     return config
@@ -148,8 +150,8 @@ def inference_config(saved_config, tile_size=None, tile_overlap=None):
             config['img_size'] = tile_size
         if tile_overlap is not None:
             config['val_tile_overlap'] = tile_overlap
-        if config['img_size'] < 14 or config['img_size'] % 14:
-            raise ValueError('Tile size must be a positive multiple of 14')
+        if not valid_native_size(config['img_size'], config['encoder']):
+            raise ValueError('Tile size must match the encoder patch size')
         if not 0 <= config['val_tile_overlap'] < config['img_size']:
             raise ValueError('Tile overlap must be between 0 and tile size - 1')
     return config

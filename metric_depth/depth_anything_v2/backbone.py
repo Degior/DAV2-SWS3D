@@ -29,6 +29,15 @@ INTERMEDIATE_LAYERS = {
 }
 
 
+def default_image_size(encoder):
+    return 528 if encoder in DINOV3_ENCODERS else 518
+
+
+def valid_native_size(size, encoder):
+    # Multiples of 14 are accepted for existing DINOv3 runs that used the padded path.
+    return size > 0 and (size % 14 == 0 or (encoder in DINOV3_ENCODERS and size % 16 == 0))
+
+
 def build_encoder(encoder):
     if encoder not in DINOV3_ENCODERS:
         return DINOv2(model_name=encoder), INTERMEDIATE_LAYERS[encoder]

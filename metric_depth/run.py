@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from depth_anything_v2.dpt import checkpoint_height_activation, height_model_class
-from depth_anything_v2.backbone import MODEL_CONFIGS, set_model_attention_backend
+from depth_anything_v2.backbone import MODEL_CONFIGS, default_image_size, set_model_attention_backend, valid_native_size
 from util.inference import predict_height_tiled, tile_starts
 
 
@@ -51,10 +51,13 @@ def colorize_height(height, min_height, max_height, cmap, grayscale):
     return (cmap(image)[:, :, :3] * 255)[:, :, ::-1].astype(np.uint8)
 
 
-def infer_image_tiled(model, raw_image, tile_size=518, overlap=126):
+def infer_image_tiled(model, raw_image, tile_size=None, overlap=126):
     """Predict at source resolution and blend overlapping square tiles."""
-    if tile_size < 14 or tile_size % 14:
-        raise ValueError('tile_size must be a positive multiple of 14')
+    encoder = getattr(model, 'encoder', None)
+    if tile_size is None:
+        tile_size = default_image_size(encoder)
+    if not valid_native_size(tile_size, encoder):
+        raise ValueError('tile_size must match the encoder patch size')
     if not 0 <= overlap < tile_size:
         raise ValueError('overlap must be between 0 and tile_size - 1')
 
@@ -72,8 +75,8 @@ def infer_image_tiled(model, raw_image, tile_size=518, overlap=126):
 def main():
     parser = argparse.ArgumentParser(description='Depth Anything V2 US3D height estimation')
     parser.add_argument('--img-path', required=True)
-    parser.add_argument('--input-size', type=int, default=518,
-                        help='tile size in pixels (multiple of 14); 518 by default')
+    parser.add_argument('--input-size', type=int,
+                        help='tile size in pixels; defaults to 518 for DINOv2 or 528 for DINOv3')
     parser.add_argument('--tile-overlap', type=int, default=126,
                         help='overlap between adjacent tiles in pixels')
     parser.add_argument('--resize-whole-image', action='store_true',
@@ -92,12 +95,6 @@ def main():
     parser.add_argument('--pred-only', action='store_true')
     parser.add_argument('--grayscale', action='store_true')
     args = parser.parse_args()
-    if not args.resize_whole_image:
-        if args.input_size < 14 or args.input_size % 14:
-            parser.error('--input-size must be a positive multiple of 14 for tiled inference')
-        if not 0 <= args.tile_overlap < args.input_size:
-            parser.error('--tile-overlap must be between 0 and --input-size - 1')
-
     device = torch.device(
         'cuda' if torch.cuda.is_available()
         else 'mps' if torch.backends.mps.is_available()
@@ -109,6 +106,13 @@ def main():
     if saved_encoder is not None and args.encoder not in (None, saved_encoder):
         parser.error('--encoder must match the checkpoint')
     args.encoder = args.encoder or saved_encoder or 'vitl'
+    if args.input_size is None:
+        args.input_size = default_image_size(args.encoder)
+    if not args.resize_whole_image:
+        if not valid_native_size(args.input_size, args.encoder):
+            parser.error('--input-size must match the encoder patch size for tiled inference')
+        if not 0 <= args.tile_overlap < args.input_size:
+            parser.error('--tile-overlap must be between 0 and --input-size - 1')
     saved_activation = checkpoint_height_activation(checkpoint)
     if saved_args and args.height_activation is not None and args.height_activation != saved_activation:
         parser.error('--height-activation must match checkpoint args')

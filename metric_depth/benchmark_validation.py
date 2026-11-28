@@ -10,24 +10,27 @@ import torch
 
 from dataset.us3d import US3D
 from depth_anything_v2.dpt import checkpoint_height_activation, height_model_class
-from depth_anything_v2.backbone import DINOV3_ENCODERS, MODEL_CONFIGS, set_model_attention_backend
+from depth_anything_v2.backbone import DINOV3_ENCODERS, MODEL_CONFIGS, default_image_size, set_model_attention_backend
 from depth_anything_v2.dinov2_layers.attention import XFORMERS_AVAILABLE
 from run import extract_model_state
 from util.inference import predict_height_tiled, tile_starts
 from util.metric import eval_depth
 
 
-def build_cases(experiment, include_full=False):
-    cases = [dict(name='sdpa_518', backend='sdpa', tile_size=518, overlap=126, batch_size=4)]
+def build_cases(experiment, include_full=False, encoder=None):
+    tile = default_image_size(encoder)
+    cases = [dict(name=f'sdpa_{tile}', backend='sdpa', tile_size=tile, overlap=126, batch_size=4)]
     if experiment == 'attention':
         cases.insert(0, dict(name='original_518', backend='manual', tile_size=518, overlap=126, batch_size=4))
     else:
+        large_tile = 2 * tile
         cases += [
-            dict(name='sdpa_1036_batch1', backend='sdpa', tile_size=1036, overlap=24, batch_size=1),
-            dict(name='sdpa_1036_batch4', backend='sdpa', tile_size=1036, overlap=24, batch_size=4),
+            dict(name=f'sdpa_{large_tile}_batch1', backend='sdpa', tile_size=large_tile, overlap=24, batch_size=1),
+            dict(name=f'sdpa_{large_tile}_batch4', backend='sdpa', tile_size=large_tile, overlap=24, batch_size=4),
         ]
         if include_full:
-            cases.append(dict(name='sdpa_2072', backend='sdpa', tile_size=2072, overlap=0, batch_size=1))
+            full_tile = 4 * tile
+            cases.append(dict(name=f'sdpa_{full_tile}', backend='sdpa', tile_size=full_tile, overlap=0, batch_size=1))
     return cases
 
 
@@ -147,7 +150,7 @@ def main():
     parser.add_argument('--repeats', type=int, default=2)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--encoder', choices=list(MODEL_CONFIGS))
-    parser.add_argument('--include-full', action='store_true', help='Also try 2072-pixel tiles in the tiles experiment')
+    parser.add_argument('--include-full', action='store_true', help='Also try a single tile covering a 2048px scene')
     parser.add_argument('--profile-attention', action='store_true')
     parser.add_argument('--prediction-atol', type=float, default=0.001)
     parser.add_argument('--prediction-rtol', type=float, default=0.0001)
@@ -218,7 +221,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     references = None
     reference_result = None
-    for case in build_cases(args.experiment, args.include_full):
+    for case in build_cases(args.experiment, args.include_full, encoder):
         print(f"Starting {case['name']}", flush=True)
         try:
             result, predictions = benchmark_case(
