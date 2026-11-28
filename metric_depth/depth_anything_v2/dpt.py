@@ -4,7 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torchvision.transforms import Compose
 
-from .dinov2 import DINOv2
+from .backbone import DINOV3_ENCODERS, SATELLITE_ENCODER, build_encoder
 from .util.blocks import FeatureFusionBlock, _make_scratch
 from .util.transform import Resize, NormalizeImage, PrepareForNet
 
@@ -53,10 +53,12 @@ class DPTHead(nn.Module):
             use_clstoken=False,
             height_activation='sigmoid',
             predict_mag=False,
+            patch_size=14,
     ):
         super(DPTHead, self).__init__()
 
         self.use_clstoken = use_clstoken
+        self.patch_size = patch_size
         if height_activation not in ('sigmoid', 'softplus'):
             raise ValueError(f'Unsupported height activation: {height_activation}')
 
@@ -127,7 +129,7 @@ class DPTHead(nn.Module):
 
         self.mag_head = nn.Conv2d(head_features_1 // 2, 1, kernel_size=3, padding=1) if predict_mag else None
 
-    def forward(self, out_features, patch_h, patch_w):
+    def forward(self, out_features, patch_h, patch_w, image_size=None):
         out = []
         for i, x in enumerate(out_features):
             if self.use_clstoken:
@@ -157,14 +159,15 @@ class DPTHead(nn.Module):
         path_1 = self.scratch.refinenet1(path_2, layer_1_rn)
 
         shared = self.scratch.output_conv1(path_1)
-        size = (patch_h * 14, patch_w * 14)
+        size = (patch_h * self.patch_size, patch_w * self.patch_size)
+        height, width = image_size if image_size is not None else size
         depth_features = F.interpolate(shared, size, mode="bilinear", align_corners=True)
-        depth = self.scratch.output_conv2(depth_features)
+        depth = self.scratch.output_conv2(depth_features)[..., :height, :width]
         if self.mag_head is None:
             return depth
 
         mag = F.interpolate(self.mag_head(shared), size, mode="bilinear", align_corners=True)
-        return depth, F.softplus(mag)
+        return depth, F.softplus(mag[..., :height, :width])
 
 
 class DepthAnythingV2(nn.Module):
@@ -182,27 +185,42 @@ class DepthAnythingV2(nn.Module):
     ):
         super(DepthAnythingV2, self).__init__()
 
-        self.intermediate_layer_idx = {
-            'vits': [2, 5, 8, 11],
-            'vitb': [2, 5, 8, 11],
-            'vitl': [4, 11, 17, 23],
-            'vitg': [9, 19, 29, 39]
-        }
-
         self.max_depth = max_depth
         self.height_activation = height_activation
-
         self.encoder = encoder
-        self.pretrained = DINOv2(model_name=encoder)
+        self.pretrained, self.intermediate_layers = build_encoder(encoder)
+        self.patch_size = self.pretrained.patch_size
+
+        if encoder == SATELLITE_ENCODER:
+            # The dataset and inference transforms emit ImageNet-normalized RGB.
+            imagenet_mean = torch.tensor([0.485, 0.456, 0.406])
+            imagenet_std = torch.tensor([0.229, 0.224, 0.225])
+            satellite_mean = torch.tensor([0.430, 0.411, 0.296])
+            satellite_std = torch.tensor([0.213, 0.156, 0.143])
+            scale = (imagenet_std / satellite_std).view(1, 3, 1, 1)
+            bias = ((imagenet_mean - satellite_mean) / satellite_std).view(1, 3, 1, 1)
+            self.register_buffer('rgb_scale', scale, persistent=False)
+            self.register_buffer('rgb_bias', bias, persistent=False)
 
         self.depth_head = DPTHead(self.pretrained.embed_dim, features, use_bn, out_channels=out_channels,
                                   use_clstoken=use_clstoken, height_activation=height_activation,
-                                  predict_mag=self._predict_mag)
+                                  predict_mag=self._predict_mag, patch_size=self.patch_size)
 
-    def _encode(self, x):
-        return self.pretrained.get_intermediate_layers(
-            x, self.intermediate_layer_idx[self.encoder], return_class_token=True,
+    def _decode(self, x):
+        height, width = x.shape[-2:]
+        if self.encoder == SATELLITE_ENCODER:
+            x = x * self.rgb_scale + self.rgb_bias
+        if self.encoder in DINOV3_ENCODERS:
+            # Preserve the native pixel dimensions used by the dataset and the tiler.
+            pad_h, pad_w = -height % self.patch_size, -width % self.patch_size
+            if pad_h or pad_w:
+                x = F.pad(x, (0, pad_w, 0, pad_h), mode='replicate')
+
+        patch_h, patch_w = (size // self.patch_size for size in x.shape[-2:])
+        features = self.pretrained.get_intermediate_layers(
+            x, n=self.intermediate_layers, return_class_token=True,
         )
+        return features, self.depth_head(features, patch_h, patch_w, (height, width))
 
     def _height(self, depth):
         if self.height_activation == 'sigmoid':
@@ -210,8 +228,8 @@ class DepthAnythingV2(nn.Module):
         return depth.squeeze(1)
 
     def forward(self, x):
-        patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
-        return self._height(self.depth_head(self._encode(x), patch_h, patch_w))
+        _, depth = self._decode(x)
+        return self._height(depth)
 
     @torch.no_grad()
     def infer_image(self, raw_image, input_size=518):
@@ -340,13 +358,11 @@ class DepthAnythingV2MagScale(DepthAnythingV2):
         super().__init__(**kwargs)
         self.scale_head = MultiScaleAttnHead(
             embed_dim=self.pretrained.embed_dim,
-            num_layers=len(self.intermediate_layer_idx[self.encoder]),
+            num_layers=len(self.intermediate_layers),
         )
 
     def forward(self, x):
-        patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
-        features = self._encode(x)
-        depth, mag = self.depth_head(features, patch_h, patch_w)
+        features, (depth, mag) = self._decode(x)
         scale = F.softplus(self.scale_head(features)).squeeze(1)
         return {'depth': self._height(depth), 'mag': mag.squeeze(1), 'scale': scale}
 
@@ -359,7 +375,7 @@ def height_model_class(state):
     return DepthAnythingV2
 
 
-class DepthAnythingV2withHeads(nn.Module):
+class DepthAnythingV2withHeads(DepthAnythingV2):
     def __init__(
             self,
             encoder='vitl',
@@ -372,33 +388,11 @@ class DepthAnythingV2withHeads(nn.Module):
             head_dropout=0.1,
             height_activation='sigmoid'
     ):
-        super(DepthAnythingV2withHeads, self).__init__()
-
-        self.intermediate_layer_idx = {
-            'vits': [2, 5, 8, 11],
-            'vitb': [2, 5, 8, 11],
-            'vitl': [4, 11, 17, 23],
-            'vitg': [9, 19, 29, 39]
-        }
-
-        self.max_depth = max_depth
-        self.height_activation = height_activation
-        self.encoder = encoder
-
-        self.pretrained = DINOv2(model_name=encoder)
-
-        self.depth_head = DPTHead(
-            self.pretrained.embed_dim,
-            features,
-            use_bn,
-            out_channels=out_channels,
-            use_clstoken=use_clstoken,
-            height_activation=height_activation
-        )
+        super().__init__(encoder=encoder, features=features, out_channels=out_channels, use_bn=use_bn,
+                         use_clstoken=use_clstoken, max_depth=max_depth, height_activation=height_activation)
 
         embed_dim = self.pretrained.embed_dim
-        num_aux_layers = len(self.intermediate_layer_idx[encoder])
-
+        num_aux_layers = len(self.intermediate_layers)
         self.scale_head = MultiScaleAttnHead(
             embed_dim=embed_dim,
             hidden_dim=head_hidden_dim,
@@ -416,18 +410,8 @@ class DepthAnythingV2withHeads(nn.Module):
         )
 
     def forward(self, x):
-        patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
-
-        features = self.pretrained.get_intermediate_layers(
-            x,
-            self.intermediate_layer_idx[self.encoder],
-            return_class_token=True
-        )
-
-        depth = self.depth_head(features, patch_h, patch_w)
-        if self.height_activation == 'sigmoid':
-            depth = depth * self.max_depth
-        depth = depth.squeeze(1)
+        features, depth = self._decode(x)
+        depth = self._height(depth)
 
         log_scale = self.scale_head(features).squeeze(1)
 
@@ -443,47 +427,3 @@ class DepthAnythingV2withHeads(nn.Module):
             "angle": angle,
             "angle_vec": angle_vec,
         }
-
-    @torch.no_grad()
-    def infer_image(self, raw_image, input_size=518):
-        image, (h, w) = self.image2tensor(raw_image, input_size)
-
-        outputs = self.forward(image)
-        depth = outputs["depth"]
-
-        depth = F.interpolate(
-            depth[:, None],
-            (h, w),
-            mode="bilinear",
-            align_corners=True
-        )[0, 0]
-
-        return depth.cpu().numpy()
-
-    def image2tensor(self, raw_image, input_size=518):
-        transform = Compose([
-            Resize(
-                width=input_size,
-                height=input_size,
-                resize_target=False,
-                keep_aspect_ratio=True,
-                ensure_multiple_of=14,
-                resize_method='lower_bound',
-                image_interpolation_method=cv2.INTER_CUBIC,
-            ),
-            NormalizeImage(
-                mean=[0.485, 0.456, 0.406],
-                std=[0.229, 0.224, 0.225]
-            ),
-            PrepareForNet(),
-        ])
-
-        h, w = raw_image.shape[:2]
-
-        image = cv2.cvtColor(raw_image, cv2.COLOR_BGR2RGB) / 255.0
-        image = transform({'image': image})['image']
-        image = torch.from_numpy(image).unsqueeze(0)
-
-        image = image.to(next(self.parameters()).device)
-
-        return image, (h, w)

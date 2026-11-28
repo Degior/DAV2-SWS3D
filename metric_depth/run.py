@@ -8,16 +8,10 @@ import numpy as np
 import torch
 
 from depth_anything_v2.dpt import checkpoint_height_activation, height_model_class
-from depth_anything_v2.dinov2_layers.attention import set_attention_backend
+from depth_anything_v2.backbone import MODEL_CONFIGS, set_model_attention_backend
 from util.inference import predict_height_tiled, tile_starts
 
 
-MODEL_CONFIGS = {
-    'vits': {'encoder': 'vits', 'features': 64, 'out_channels': [48, 96, 192, 384]},
-    'vitb': {'encoder': 'vitb', 'features': 128, 'out_channels': [96, 192, 384, 768]},
-    'vitl': {'encoder': 'vitl', 'features': 256, 'out_channels': [256, 512, 1024, 1024]},
-    'vitg': {'encoder': 'vitg', 'features': 384, 'out_channels': [1536, 1536, 1536, 1536]},
-}
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp'}
 
 
@@ -85,7 +79,7 @@ def main():
     parser.add_argument('--resize-whole-image', action='store_true',
                         help='use the previous whole-image resizing method')
     parser.add_argument('--outdir', default='./vis_height')
-    parser.add_argument('--encoder', default='vitl', choices=list(MODEL_CONFIGS))
+    parser.add_argument('--encoder', choices=list(MODEL_CONFIGS), help='Defaults to the checkpoint encoder, or vitl')
     parser.add_argument('--attention-backend', choices=['manual', 'sdpa'],
                         help='Defaults to the checkpoint backend, or original attention for legacy weights')
     parser.add_argument('--load-from', required=True)
@@ -111,6 +105,10 @@ def main():
     )
     checkpoint = torch.load(args.load_from, map_location='cpu')
     saved_args = checkpoint.get('args', {}) if isinstance(checkpoint, dict) else {}
+    saved_encoder = saved_args.get('encoder')
+    if saved_encoder is not None and args.encoder not in (None, saved_encoder):
+        parser.error('--encoder must match the checkpoint')
+    args.encoder = args.encoder or saved_encoder or 'vitl'
     saved_activation = checkpoint_height_activation(checkpoint)
     if saved_args and args.height_activation is not None and args.height_activation != saved_activation:
         parser.error('--height-activation must match checkpoint args')
@@ -123,7 +121,7 @@ def main():
     model_class = height_model_class(state)
     model = model_class(**{**MODEL_CONFIGS[args.encoder], 'max_depth': args.max_depth,
                            'height_activation': args.height_activation})
-    set_attention_backend(model, args.attention_backend or saved_args.get('attention_backend', 'manual'))
+    set_model_attention_backend(model, args.attention_backend or saved_args.get('attention_backend'))
     model.load_state_dict(state, strict=True)
     model = model.to(device).eval()
 

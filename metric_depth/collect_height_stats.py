@@ -13,8 +13,8 @@ from torch.utils.data import DataLoader, Subset
 
 from dataset.us3d import US3D
 from depth_anything_v2.dpt import checkpoint_height_activation, height_model_class
-from depth_anything_v2.dinov2_layers.attention import set_attention_backend
-from run import MODEL_CONFIGS, extract_model_state
+from depth_anything_v2.backbone import MODEL_CONFIGS, resolve_attention_backend, set_model_attention_backend
+from run import extract_model_state
 from util.inference import predict_height_tiled, tile_starts
 from util.metric import eval_depth
 
@@ -121,14 +121,15 @@ def checkpoint_config(checkpoint):
     mode = saved.get('sampling_mode', 'resize')
     if mode not in {'resize', 'native'}:
         raise ValueError(f'Unsupported sampling mode: {mode}')
+    encoder = saved.get('encoder', 'vitl')
     config = {
-        'encoder': saved.get('encoder', 'vitl'),
+        'encoder': encoder,
         'sampling_mode': mode,
         'img_size': saved.get('val_img_size', saved.get('img_size', 518)),
         'val_tile_overlap': saved.get('val_tile_overlap', 126),
         'max_depth': saved.get('max_depth', 250.0),
         'height_activation': checkpoint_height_activation(checkpoint),
-        'attention_backend': saved.get('attention_backend', 'manual'),
+        'attention_backend': resolve_attention_backend(encoder, saved.get('attention_backend')),
     }
     if mode == 'native':
         if config['img_size'] < 14 or config['img_size'] % 14:
@@ -275,7 +276,7 @@ def main():
     model = model_class(**MODEL_CONFIGS[config['encoder']], max_depth=config['max_depth'],
                         height_activation=config['height_activation'])
     model.load_state_dict(state, strict=True)
-    set_attention_backend(model, config['attention_backend'])
+    set_model_attention_backend(model, config['attention_backend'])
     model.to(device).eval()
     del checkpoint, state
     gc.collect()

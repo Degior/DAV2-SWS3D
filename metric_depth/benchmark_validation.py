@@ -10,8 +10,9 @@ import torch
 
 from dataset.us3d import US3D
 from depth_anything_v2.dpt import checkpoint_height_activation, height_model_class
-from depth_anything_v2.dinov2_layers.attention import XFORMERS_AVAILABLE, set_attention_backend
-from run import MODEL_CONFIGS, extract_model_state
+from depth_anything_v2.backbone import DINOV3_ENCODERS, MODEL_CONFIGS, set_model_attention_backend
+from depth_anything_v2.dinov2_layers.attention import XFORMERS_AVAILABLE
+from run import extract_model_state
 from util.inference import predict_height_tiled, tile_starts
 from util.metric import eval_depth
 
@@ -42,7 +43,7 @@ def predict(model, image, case):
 
 
 def benchmark_case(model, samples, case, repeats, device, max_depth, references, atol, rtol):
-    set_attention_backend(model, case['backend'])
+    set_model_attention_backend(model, case['backend'])
     with torch.inference_mode():
         warm_image = samples[0]['image'].unsqueeze(0).to(device)
         warm_prediction = predict(model, warm_image, case)
@@ -127,7 +128,7 @@ def benchmark_case(model, samples, case, repeats, device, max_depth, references,
 def profile_attention(model, sample, case, device):
     from torch.profiler import ProfilerActivity, profile
 
-    set_attention_backend(model, case['backend'])
+    set_model_attention_backend(model, case['backend'])
     image = sample['image'].unsqueeze(0).to(device)
     image = image[:, :, :case['tile_size'], :case['tile_size']]
     with torch.inference_mode(), profile(activities=[ProfilerActivity.CPU]) as profiler:
@@ -168,7 +169,12 @@ def main():
     checkpoint = torch.load(args.checkpoint, map_location='cpu', weights_only=False)
     saved_args = checkpoint.get('args', {})
     state = extract_model_state(checkpoint)
-    encoder = args.encoder or saved_args.get('encoder', 'vitl')
+    saved_encoder = saved_args.get('encoder')
+    if saved_encoder is not None and args.encoder not in (None, saved_encoder):
+        parser.error('--encoder must match the checkpoint')
+    encoder = args.encoder or saved_encoder or 'vitl'
+    if encoder in DINOV3_ENCODERS and args.experiment == 'attention':
+        parser.error('DINOv3 uses SDPA; select --experiment tiles')
     max_depth = saved_args.get('max_depth', 250.0)
     model_class = height_model_class(state)
     model = model_class(**MODEL_CONFIGS[encoder], max_depth=max_depth,
@@ -193,7 +199,9 @@ def main():
         'gpu': torch.cuda.get_device_name(device),
         'precision': 'float32; autocast disabled',
         'xformers_available': XFORMERS_AVAILABLE,
-        'original_attention': 'xformers' if XFORMERS_AVAILABLE else 'manual',
+        'original_attention': (
+            'sdpa' if encoder in DINOV3_ENCODERS else ('xformers' if XFORMERS_AVAILABLE else 'manual')
+        ),
         'matmul_allow_tf32': torch.backends.cuda.matmul.allow_tf32,
         'cudnn_allow_tf32': torch.backends.cudnn.allow_tf32,
         'timing_scope': 'Inference and tile blending only; synchronized; excludes CPU loading, transfers and metrics',

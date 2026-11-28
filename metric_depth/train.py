@@ -25,7 +25,9 @@ from dataset.us3d_with_heads import US3DWH
 from depth_anything_v2.dpt import (
     DepthAnythingV2, DepthAnythingV2MagScale, DepthAnythingV2withHeads, checkpoint_height_activation,
 )
-from depth_anything_v2.dinov2_layers.attention import set_attention_backend
+from depth_anything_v2.backbone import (
+    DINOV3_ENCODERS, MODEL_CONFIGS, resolve_attention_backend, set_model_attention_backend,
+)
 from prepare_agl_city_stats import us3d_city, validate_agl_city_stats
 from util.dist_helper import setup_distributed
 from util.loss import BerHuLoss, HeightLoss, L1AGLLoss, L1AGLMagScaleLoss, L1MSELoss
@@ -35,7 +37,7 @@ from util.utils import depth_to_colormap, init_log
 
 
 parser = argparse.ArgumentParser(description='Depth Anything V2 for US3D height estimation')
-parser.add_argument('--encoder', default='vitl', choices=['vits', 'vitb', 'vitl', 'vitg'])
+parser.add_argument('--encoder', choices=list(MODEL_CONFIGS), help='Defaults to the checkpoint encoder, or vitl')
 parser.add_argument('--attention-backend', choices=['manual', 'sdpa'],
                     help='Fresh training defaults to the original attention; resume inherits the saved backend')
 parser.add_argument('--dataset', default='us3d', choices=['us3d', 'us3dwh'])
@@ -94,7 +96,7 @@ parser.add_argument('--photometric-prob', type=float,
 parser.add_argument('--angle-unit', default='radians', choices=['radians', 'degrees'])
 parser.add_argument('--lambda-scale', default=0.05, type=float)
 parser.add_argument('--lambda-angle', default=0.05, type=float)
-parser.add_argument('--pretrained-from', type=str)
+parser.add_argument('--pretrained-from', help='Depth Anything V2 checkpoint or official DINOv3 backbone .pth')
 parser.add_argument('--resume', type=str)
 parser.add_argument('--resume-lr', type=float,
                     help='Override the backbone learning rate on resume while preserving optimizer state')
@@ -107,13 +109,6 @@ parser.add_argument('--seed', default=42, type=int)
 parser.add_argument('--local-rank', default=0, type=int)
 parser.add_argument('--port', default=None, type=int)
 
-
-MODEL_CONFIGS = {
-    'vits': {'encoder': 'vits', 'features': 64, 'out_channels': [48, 96, 192, 384]},
-    'vitb': {'encoder': 'vitb', 'features': 128, 'out_channels': [96, 192, 384, 768]},
-    'vitl': {'encoder': 'vitl', 'features': 256, 'out_channels': [256, 512, 1024, 1024]},
-    'vitg': {'encoder': 'vitg', 'features': 384, 'out_channels': [1536, 1536, 1536, 1536]},
-}
 
 ACCUMULATING_HEIGHT_LOSSES = {'l1-mse', 'l1-agl'}
 
@@ -129,6 +124,10 @@ def freeze_structurally_unused_parameters(model):
     # DINO's mask token is only used for masked pretraining. DPT refinenet4 is
     # called without a skip tensor, so its first residual unit is also unused.
     model.pretrained.mask_token.requires_grad_(False)
+    # The SAT backbone's local CLS norm is used for DINOv3 crop pretraining only.
+    local_cls_norm = getattr(model.pretrained, 'local_cls_norm', None)
+    if local_cls_norm is not None:
+        local_cls_norm.requires_grad_(False)
     for param in model.depth_head.scratch.refinenet4.resConfUnit1.parameters():
         param.requires_grad = False
 
@@ -150,6 +149,11 @@ def extract_model_state(checkpoint):
 def load_pretrained_backbone(model, path, logger):
     checkpoint = torch.load(path, map_location='cpu')
     state = extract_model_state(checkpoint)
+    if model.encoder in DINOV3_ENCODERS:
+        model.pretrained.load_state_dict(state, strict=True)
+        logger.info('Loaded %d DINOv3 backbone tensors from %s', len(state), path)
+        return
+
     backbone_state = {key: value for key, value in state.items() if key.startswith('pretrained.')}
     if not backbone_state:
         raise ValueError(f'No pretrained.* weights found in {path}')
@@ -230,6 +234,12 @@ def main():
 
     resume_checkpoint = torch.load(args.resume, map_location='cpu') if args.resume else None
     saved_args = resume_checkpoint.get('args', {}) if resume_checkpoint is not None else {}
+    saved_encoder = saved_args.get('encoder')
+    if saved_encoder is not None and args.encoder not in (None, saved_encoder):
+        parser.error('--encoder must match the resumed checkpoint')
+    args.encoder = args.encoder or saved_encoder or 'vitl'
+    if args.encoder in DINOV3_ENCODERS and not (args.resume or args.pretrained_from):
+        parser.error('Fresh DINOv3 training requires --pretrained-from with the official backbone .pth')
     if args.train_steps is None:
         args.train_steps = saved_args.get('train_steps')
     experiment_steps = int(resume_checkpoint.get('experiment_steps', 0)) if resume_checkpoint else 0
@@ -296,7 +306,12 @@ def main():
     elif (args.agl_city_stats is not None or args.agl_weight is not None
           or args.agl_focal or args.agl_height_weights is not None):
         parser.error('AGL parameters require --height-loss l1-agl')
-    args.attention_backend = args.attention_backend or saved_args.get('attention_backend', 'manual')
+    try:
+        args.attention_backend = resolve_attention_backend(
+            args.encoder, args.attention_backend or saved_args.get('attention_backend')
+        )
+    except ValueError as error:
+        parser.error(str(error))
     if args.sampling_mode is None:
         args.sampling_mode = saved_args.get(
             'sampling_mode', 'resize' if resume_checkpoint is not None or args.dataset == 'us3dwh' else 'native'
@@ -426,7 +441,7 @@ def main():
         model_class = DepthAnythingV2withHeads
     model = model_class(**{**MODEL_CONFIGS[args.encoder], 'max_depth': args.max_depth,
                            'height_activation': args.height_activation})
-    set_attention_backend(model, args.attention_backend)
+    set_model_attention_backend(model, args.attention_backend)
 
     if args.pretrained_from:
         load_pretrained_backbone(model, args.pretrained_from, logger)
