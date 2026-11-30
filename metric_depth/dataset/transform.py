@@ -212,19 +212,12 @@ class NormalizeImage(object):
     """Normlize image by given mean and std.
     """
 
-    def __init__(self, mean, std, input_uint8=False):
+    def __init__(self, mean, std):
         self.__mean = mean
         self.__std = std
-        self.__table = None
-        if input_uint8:
-            levels = np.arange(256, dtype=np.float64)[:, None] / 255.0
-            self.__table = ((levels - mean) / std).astype(np.float32).reshape(256, 1, 3)
 
     def __call__(self, sample):
-        if self.__table is None:
-            sample["image"] = (sample["image"] - self.__mean) / self.__std
-        else:
-            sample["image"] = cv2.LUT(sample["image"], self.__table)
+        sample["image"] = (sample["image"] - self.__mean) / self.__std
 
         return sample
 
@@ -238,7 +231,7 @@ class PrepareForNet(object):
 
     def __call__(self, sample):
         image = np.transpose(sample["image"], (2, 0, 1))
-        sample["image"] = np.ascontiguousarray(image, dtype=np.float32)
+        sample["image"] = np.ascontiguousarray(image).astype(np.float32)
 
         if "mask" in sample:
             sample["mask"] = sample["mask"].astype(np.float32)
