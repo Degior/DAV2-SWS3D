@@ -7,6 +7,7 @@ import os
 import pprint
 import random
 import tempfile
+import zipfile
 from contextlib import nullcontext
 from pathlib import Path
 from statistics import harmonic_mean
@@ -149,7 +150,7 @@ def extract_model_state(checkpoint):
 
 
 def load_pretrained_backbone(model, path, logger):
-    checkpoint = torch.load(path, map_location='cpu')
+    checkpoint = load_checkpoint(path)
     state = extract_model_state(checkpoint)
     if model.encoder in DINOV3_ENCODERS:
         model.pretrained.load_state_dict(state, strict=True)
@@ -215,6 +216,12 @@ def save_checkpoint(checkpoint, destination):
         temporary.unlink(missing_ok=True)
 
 
+def load_checkpoint(path):
+    # Each DDP rank opens the same file. Map ZIP checkpoints instead of
+    # allocating a separate RAM copy of the backbone and AdamW state per rank.
+    return torch.load(path, map_location='cpu', mmap=zipfile.is_zipfile(path))
+
+
 def ramp_learning_rate(start, target, ramp_steps, completed_steps):
     if ramp_steps <= 1 or completed_steps >= ramp_steps - 1:
         return target
@@ -234,7 +241,7 @@ def main():
     if args.min_depth < 0 or args.max_depth <= args.min_depth:
         parser.error('Expected 0 <= min-depth < max-depth')
 
-    resume_checkpoint = torch.load(args.resume, map_location='cpu') if args.resume else None
+    resume_checkpoint = load_checkpoint(args.resume) if args.resume else None
     saved_args = resume_checkpoint.get('args', {}) if resume_checkpoint is not None else {}
     saved_encoder = saved_args.get('encoder')
     if saved_encoder is not None and args.encoder not in (None, saved_encoder):
@@ -425,10 +432,14 @@ def main():
         trainset, batch_size=args.bs, pin_memory=True, num_workers=args.num_workers,
         drop_last=True, sampler=trainsampler, persistent_workers=args.num_workers > 0,
     )
+    native_validation = args.sampling_mode == 'native'
+    # Native validation reads whole scenes. Keep a single pageable scene per rank
+    # rather than maintaining a second persistent pool of full-scene batches.
+    val_workers = 0 if native_validation else args.num_workers
     valloader = DataLoader(
-        valset, batch_size=1, pin_memory=True, num_workers=args.num_workers,
-        drop_last=False, sampler=valsampler, persistent_workers=args.num_workers > 0,
-        prefetch_factor=1 if args.num_workers > 0 else None,
+        valset, batch_size=1, pin_memory=not native_validation, num_workers=val_workers,
+        drop_last=False, sampler=valsampler, persistent_workers=val_workers > 0,
+        prefetch_factor=1 if val_workers > 0 else None,
     )
     start_batch = int(resume_checkpoint.get('next_batch', 0)) if resume_checkpoint else 0
     if not 0 <= start_batch < len(trainloader):
@@ -558,6 +569,7 @@ def main():
             logger.info('Training: native %dx%d random crops; validation: native %dx%d tiles with %d px overlap',
                         args.img_size, args.img_size, args.val_img_size, args.val_img_size, args.val_tile_overlap)
             logger.info('Validation tile batch size: %d', args.val_tile_batch_size)
+            logger.info('Native validation reads one scene per rank without worker prefetch or pinned RAM')
             if args.height_crop_prob:
                 logger.info('Height-targeted crop attempts: %.0f%%; 5-20 m first: %.0f%% of targeted attempts; '
                             'fallback uses the same image',
@@ -719,6 +731,7 @@ def main():
                 break
 
         next_batch = i + 1 if i + 1 < len(trainloader) else 0
+        del sample
         start_batch = 0
 
         if crop_counts is not None:
@@ -741,9 +754,9 @@ def main():
         metric_counts = {name: torch.zeros((), device=device) for name in metric_names}
 
         for i, sample in enumerate(valloader):
-            img = sample['image'].to(device, non_blocking=True).float()
-            depth = sample['depth'].to(device, non_blocking=True)[0]
-            valid_mask = sample['valid_mask'].to(device, non_blocking=True)[0]
+            img = sample['image'].to(device, non_blocking=valloader.pin_memory).float()
+            depth = sample['depth'].to(device, non_blocking=valloader.pin_memory)[0]
+            valid_mask = sample['valid_mask'].to(device, non_blocking=valloader.pin_memory)[0]
             with torch.no_grad():
                 if args.sampling_mode == 'native':
                     tiled = predict_height_tiled(
@@ -798,6 +811,7 @@ def main():
                 writer.add_image('val/image', image_vis, epoch)
                 writer.add_image('val/pred_height_color', depth_to_colormap(pred.detach().cpu()), epoch)
                 writer.add_image('val/gt_height_color', depth_to_colormap(depth.detach().cpu()), epoch)
+            del sample
 
         averages = reduce_metric_dict(metric_sums, metric_counts)
         if rank == 0:

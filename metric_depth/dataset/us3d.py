@@ -68,6 +68,8 @@ class US3D(Dataset):
         if with_scale and sampling_mode != 'native':
             raise ValueError('VFLOW scale requires native US3D pixels')
         self.with_scale = with_scale
+        # Native crops and rotations can operate directly on the source RGB bytes.
+        self.use_uint8_rgb = sampling_mode == 'native' and not photometric_prob
         self.filelist = read_us3d_split(filelist_path, with_scale=with_scale)
 
         net_w, net_h = size
@@ -91,7 +93,7 @@ class US3D(Dataset):
             transforms.append(NativeAugment(rotate90, photometric_prob))
         self.transform = Compose(transforms + [
             NormalizeImage(mean=[0.485, 0.456, 0.406],
-                           std=[0.229, 0.224, 0.225]),
+                           std=[0.229, 0.224, 0.225], input_uint8=self.use_uint8_rgb),
             PrepareForNet(),
         ] + ([Crop(size[0])] if mode == 'train' and sampling_mode == 'resize' else []))
 
@@ -109,7 +111,9 @@ class US3D(Dataset):
         image = cv2.imread(image_path)
         if image is None:
             raise FileNotFoundError(f"Image not found: {image_path}")
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB) / 255.0
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        if not self.use_uint8_rgb:
+            image = image / 255.0
 
         height_map = read_us3d_height(height_path)
         if height_map.shape != image.shape[:2]:
