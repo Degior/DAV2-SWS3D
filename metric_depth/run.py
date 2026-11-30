@@ -76,7 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description='Depth Anything V2 US3D height estimation')
     parser.add_argument('--img-path', required=True)
     parser.add_argument('--input-size', type=int,
-                        help='tile size in pixels; defaults to 518 for DINOv2 or 528 for DINOv3')
+                        help='Tile size in pixels; defaults to checkpoint val_img_size / img_size, then the encoder size')
     parser.add_argument('--tile-overlap', type=int, default=126,
                         help='overlap between adjacent tiles in pixels')
     parser.add_argument('--resize-whole-image', action='store_true',
@@ -107,7 +107,9 @@ def main():
         parser.error('--encoder must match the checkpoint')
     args.encoder = args.encoder or saved_encoder or 'vitl'
     if args.input_size is None:
-        args.input_size = default_image_size(args.encoder)
+        args.input_size = (
+            saved_args.get('val_img_size') or saved_args.get('img_size') or default_image_size(args.encoder)
+        )
     if not args.resize_whole_image:
         if not valid_native_size(args.input_size, args.encoder):
             parser.error('--input-size must match the encoder patch size for tiled inference')

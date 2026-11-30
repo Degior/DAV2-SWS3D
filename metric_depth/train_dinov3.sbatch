@@ -28,7 +28,7 @@ export OPENCV_LOG_LEVEL=ERROR OMP_NUM_THREADS=1
 exec "$PYTHON_BIN" -u -m torch.distributed.run \
     --standalone --nnodes=1 --nproc-per-node=gpu train.py \
     --encoder "${ENCODER:-dinov3-vitl16-sat493m}" \
-    --dataset us3d --sampling-mode native --height-loss berhu \
+    --dataset us3d --sampling-mode native \
     --train-split "$TRAIN_SPLIT" --val-split "$VAL_SPLIT" \
     --save-path "$RUN_DIR" --epochs "${EPOCHS:-40}" \
     --bs "${BATCH_SIZE:-2}" --num-workers "${NUM_WORKERS:-8}" \

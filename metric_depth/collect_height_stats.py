@@ -283,7 +283,7 @@ def main():
     del checkpoint, state
     gc.collect()
     dataset = US3D(args.val_split, 'val', size=(config['img_size'], config['img_size']),
-                   sampling_mode=config['sampling_mode'])
+                   sampling_mode=config['sampling_mode'], patch_size=model.patch_size)
     selected = list(range(min(args.max_images or len(dataset), len(dataset))))
     loader = DataLoader(Subset(dataset, selected), batch_size=1, num_workers=args.num_workers,
                         pin_memory=device.type == 'cuda',

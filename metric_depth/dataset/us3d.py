@@ -54,7 +54,7 @@ class US3D(Dataset):
 
     def __init__(self, filelist_path, mode, size=(518, 518), sampling_mode='resize',
                  height_crop_prob=0.0, max_depth=250.0, height_crop_mid_first_prob=0.5,
-                 with_scale=False, rotate90=False, photometric_prob=0.0):
+                 with_scale=False, rotate90=False, photometric_prob=0.0, patch_size=14):
         self.mode = mode
         self.size = size
         if sampling_mode not in {'resize', 'native'}:
@@ -78,7 +78,7 @@ class US3D(Dataset):
                 height=net_h,
                 resize_target=(mode == 'train'),
                 keep_aspect_ratio=True,
-                ensure_multiple_of=14,
+                ensure_multiple_of=patch_size,
                 resize_method='lower_bound',
                 image_interpolation_method=cv2.INTER_CUBIC,
             ))

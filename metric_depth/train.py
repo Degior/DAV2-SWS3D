@@ -394,7 +394,7 @@ def main():
         logger.info('%s\n', pprint.pformat({**vars(args), 'ngpus': world_size}))
 
     size = (args.img_size, args.img_size)
-    dataset_kwargs = {'size': size}
+    dataset_kwargs = {'size': size, 'patch_size': 16 if args.encoder in DINOV3_ENCODERS else 14}
     if args.dataset == 'us3dwh':
         dataset_class = US3DWH
         dataset_kwargs['angle_unit'] = args.angle_unit
