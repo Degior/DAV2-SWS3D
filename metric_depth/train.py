@@ -34,11 +34,12 @@ from util.metric import METRIC_NAMES, eval_depth
 from util.utils import depth_to_colormap, init_log
 
 
-parser = argparse.ArgumentParser(description='Depth Anything V2 for US3D height estimation')
+parser = argparse.ArgumentParser(description='Depth Anything V2 for above-ground height estimation')
 parser.add_argument('--encoder', default='vitl', choices=['vits', 'vitb', 'vitl', 'vitg'])
 parser.add_argument('--attention-backend', choices=['manual', 'sdpa'],
                     help='Fresh training defaults to the original attention; resume inherits the saved backend')
-parser.add_argument('--dataset', default='us3d', choices=['us3d', 'us3dwh'])
+parser.add_argument('--dataset', default='us3d', choices=['us3d', 'us3dwh', 'gamus'])
+parser.add_argument('--gamus-root', help='GAMUS directory containing images/train and heights/train')
 parser.add_argument('--train-split', default='dataset/splits/us3d/train.txt')
 parser.add_argument('--val-split', default='dataset/splits/us3d/val.txt')
 parser.add_argument('--freeze-backbone', action='store_true')
@@ -95,6 +96,7 @@ parser.add_argument('--angle-unit', default='radians', choices=['radians', 'degr
 parser.add_argument('--lambda-scale', default=0.05, type=float)
 parser.add_argument('--lambda-angle', default=0.05, type=float)
 parser.add_argument('--pretrained-from', type=str)
+parser.add_argument('--init-from', help='Initialize the full model from a checkpoint without resuming training')
 parser.add_argument('--resume', type=str)
 parser.add_argument('--resume-lr', type=float,
                     help='Override the backbone learning rate on resume while preserving optimizer state')
@@ -215,10 +217,83 @@ def ramp_learning_rate(start, target, ramp_steps, completed_steps):
     return start + (target - start) * completed_steps / (ramp_steps - 1)
 
 
+def validate_epoch(model, valloader, args, device, writer, epoch):
+    model.eval()
+    metric_names = list(METRIC_NAMES)
+    if args.dataset == 'us3dwh':
+        metric_names += ['scale_log_mae', 'angle_mae_deg']
+    if args.mag_scale:
+        metric_names += ['mag_rmse_px', 'scale_mae_px_per_m']
+    metric_sums = {name: torch.zeros((), device=device) for name in metric_names}
+    metric_counts = {name: torch.zeros((), device=device) for name in metric_names}
+
+    for i, sample in enumerate(valloader):
+        img = sample['image'].to(device, non_blocking=True).float()
+        depth = sample['depth'].to(device, non_blocking=True)[0]
+        valid_mask = sample['valid_mask'].to(device, non_blocking=True)[0]
+        with torch.no_grad():
+            if args.sampling_mode == 'native':
+                tiled = predict_height_tiled(
+                    model.module, img, args.val_img_size, args.val_tile_overlap,
+                    batch_size=args.val_tile_batch_size, return_mag_scale=args.mag_scale,
+                )
+                pred = (tiled['depth'] if args.mag_scale else tiled)[0]
+            else:
+                outputs = model(img)
+                pred = outputs['depth'] if args.dataset == 'us3dwh' else outputs
+                pred = F.interpolate(
+                    pred[:, None], depth.shape[-2:], mode='bilinear', align_corners=True
+                )[0, 0]
+
+        eval_mask = (
+            valid_mask.bool() & torch.isfinite(depth) & torch.isfinite(pred)
+            & (depth >= 0.0) & (depth <= args.max_depth)
+        )
+        current = eval_depth(pred[eval_mask], depth[eval_mask])
+        for name, value in current.items():
+            metric_sums[name] += value
+            metric_counts[name] += 1
+
+        if args.mag_scale:
+            scale_gt = sample['scale'].to(device)[0]
+            metric_sums['scale_mae_px_per_m'] += (tiled['scale'] - scale_gt).abs()
+            metric_counts['scale_mae_px_per_m'] += 1
+            if eval_mask.any():
+                mag_error = tiled['mag'][0][eval_mask] - depth[eval_mask] * scale_gt
+                metric_sums['mag_rmse_px'] += mag_error.square().mean().sqrt()
+                metric_counts['mag_rmse_px'] += 1
+
+        if args.dataset == 'us3dwh':
+            scale_gt = sample['scale'].to(device)
+            angle_gt = sample['angle'].to(device)
+            metric_sums['scale_log_mae'] += torch.abs(
+                outputs['scale'] - torch.log(scale_gt.clamp_min(1e-6))
+            ).mean()
+            metric_counts['scale_log_mae'] += 1
+            angle_diff = torch.atan2(
+                torch.sin(outputs['angle'] - angle_gt),
+                torch.cos(outputs['angle'] - angle_gt),
+            ).abs()
+            metric_sums['angle_mae_deg'] += torch.rad2deg(angle_diff).mean()
+            metric_counts['angle_mae_deg'] += 1
+
+        if writer is not None and i == 0:
+            image_vis = img[0].detach().cpu()
+            mean = torch.tensor([0.485, 0.456, 0.406])[:, None, None]
+            std = torch.tensor([0.229, 0.224, 0.225])[:, None, None]
+            image_vis = (image_vis * std + mean).clamp(0, 1)
+            writer.add_image('val/image', image_vis, epoch)
+            writer.add_image('val/pred_height_color', depth_to_colormap(pred.detach().cpu()), epoch)
+            writer.add_image('val/gt_height_color', depth_to_colormap(depth.detach().cpu()), epoch)
+
+    return reduce_metric_dict(metric_sums, metric_counts)
+
+
 def main():
     args = parser.parse_args()
-    if args.pretrained_from and args.resume:
-        parser.error('--pretrained-from and --resume are mutually exclusive')
+    if sum(bool(path) for path in (args.pretrained_from, args.init_from, args.resume)) > 1:
+        parser.error('--pretrained-from, --init-from and --resume are mutually exclusive')
+    use_validation = args.dataset != 'gamus'
     if args.resume_lr is not None:
         if not args.resume or not math.isfinite(args.resume_lr) or args.resume_lr <= 0:
             parser.error('--resume-lr requires --resume and a finite positive learning rate')
@@ -230,6 +305,17 @@ def main():
 
     resume_checkpoint = torch.load(args.resume, map_location='cpu') if args.resume else None
     saved_args = resume_checkpoint.get('args', {}) if resume_checkpoint is not None else {}
+    if resume_checkpoint is not None and (not use_validation or saved_args.get('dataset') == 'gamus'):
+        if args.dataset != saved_args.get('dataset'):
+            parser.error('--resume must use the same dataset for GAMUS; use --init-from to transfer weights')
+    if not use_validation:
+        args.gamus_root = args.gamus_root or saved_args.get('gamus_root')
+        if not args.gamus_root:
+            parser.error('--dataset gamus requires --gamus-root')
+        if args.reset_best:
+            parser.error('--reset-best requires validation')
+    elif args.gamus_root:
+        parser.error('--gamus-root requires --dataset gamus')
     if args.train_steps is None:
         args.train_steps = saved_args.get('train_steps')
     experiment_steps = int(resume_checkpoint.get('experiment_steps', 0)) if resume_checkpoint else 0
@@ -309,8 +395,8 @@ def main():
         args.photometric_prob = saved_args.get('photometric_prob', 0.0)
     if not 0 <= args.photometric_prob <= 1:
         parser.error('--photometric-prob must be between 0 and 1')
-    if (args.rotate90 or args.photometric_prob) and (args.dataset != 'us3d' or args.sampling_mode != 'native'):
-        parser.error('Native augmentations require --dataset us3d --sampling-mode native')
+    if (args.rotate90 or args.photometric_prob) and args.sampling_mode != 'native':
+        parser.error('Native augmentations require --sampling-mode native')
     if args.height_crop_prob is None:
         args.height_crop_prob = saved_args.get('height_crop_prob', 0.0)
     if args.height_crop_mid_first_prob is None:
@@ -319,41 +405,47 @@ def main():
         parser.error('--height-crop-prob must be between 0 and 1')
     if not 0.0 <= args.height_crop_mid_first_prob <= 1.0:
         parser.error('--height-crop-mid-first-prob must be between 0 and 1')
-    if args.height_crop_prob and (args.dataset != 'us3d' or args.sampling_mode != 'native'):
-        parser.error('--height-crop-prob requires --dataset us3d --sampling-mode native')
-    if args.val_img_size is None:
-        args.val_img_size = saved_args.get('val_img_size', args.img_size)
-    if args.val_tile_batch_size is None:
-        args.val_tile_batch_size = saved_args.get('val_tile_batch_size', args.micro_batch_size)
-    if args.val_img_size < 1:
-        parser.error('--val-img-size must be positive')
-    if args.val_tile_batch_size < 1:
-        parser.error('--val-tile-batch-size must be positive')
-    if args.val_tile_overlap is None:
-        args.val_tile_overlap = saved_args.get('val_tile_overlap', 126)
+    if args.height_crop_prob and args.sampling_mode != 'native':
+        parser.error('--height-crop-prob requires --sampling-mode native')
+    if not use_validation and args.sampling_mode != 'native':
+        parser.error('--dataset gamus requires --sampling-mode native')
     if args.sampling_mode == 'native':
-        if args.dataset != 'us3d':
-            parser.error('Native crops currently require --dataset us3d')
+        if args.dataset == 'us3dwh':
+            parser.error('Native crops require --dataset us3d or gamus')
         if args.img_size < 14 or args.img_size % 14:
             parser.error('--img-size must be a positive multiple of 14 for native crops')
-        if args.val_img_size < 14 or args.val_img_size % 14:
-            parser.error('--val-img-size must be a positive multiple of 14 for native tiles')
-        if not 0 <= args.val_tile_overlap < args.val_img_size:
-            parser.error('--val-tile-overlap must be between 0 and --val-img-size - 1')
-    validation_inference = {'sampling_mode': args.sampling_mode, 'img_size': args.val_img_size}
-    if args.sampling_mode == 'native':
-        validation_inference['overlap'] = args.val_tile_overlap
-    if resume_checkpoint is not None:
-        saved_activation = checkpoint_height_activation(resume_checkpoint)
+    if use_validation:
+        if args.val_img_size is None:
+            args.val_img_size = saved_args.get('val_img_size', args.img_size)
+        if args.val_tile_batch_size is None:
+            args.val_tile_batch_size = saved_args.get('val_tile_batch_size', args.micro_batch_size)
+        if args.val_img_size < 1:
+            parser.error('--val-img-size must be positive')
+        if args.val_tile_batch_size < 1:
+            parser.error('--val-tile-batch-size must be positive')
+        if args.val_tile_overlap is None:
+            args.val_tile_overlap = saved_args.get('val_tile_overlap', 126)
+        validation_inference = {'sampling_mode': args.sampling_mode, 'img_size': args.val_img_size}
+        if args.sampling_mode == 'native':
+            if args.val_img_size < 14 or args.val_img_size % 14:
+                parser.error('--val-img-size must be a positive multiple of 14 for native tiles')
+            if not 0 <= args.val_tile_overlap < args.val_img_size:
+                parser.error('--val-tile-overlap must be between 0 and --val-img-size - 1')
+            validation_inference['overlap'] = args.val_tile_overlap
+    init_checkpoint = torch.load(args.init_from, map_location='cpu') if args.init_from else None
+    weight_checkpoint = resume_checkpoint if resume_checkpoint is not None else init_checkpoint
+    if weight_checkpoint is not None:
+        saved_activation = checkpoint_height_activation(weight_checkpoint)
         if args.height_activation is not None and args.height_activation != saved_activation:
-            parser.error('--height-activation must match the resumed checkpoint')
-        if 'max_depth' in saved_args and args.max_depth != saved_args['max_depth']:
-            parser.error('--max-depth must match the resumed checkpoint')
+            parser.error('--height-activation must match the checkpoint')
+        checkpoint_args = weight_checkpoint.get('args', {})
+        if 'max_depth' in checkpoint_args and args.max_depth != checkpoint_args['max_depth']:
+            parser.error('--max-depth must match the checkpoint')
         args.height_activation = saved_activation
     else:
         args.height_activation = args.height_activation or 'sigmoid'
     if args.zero_height_after_epochs is None:
-        args.zero_height_after_epochs = saved_args.get('zero_height_after_epochs', 15)
+        args.zero_height_after_epochs = saved_args.get('zero_height_after_epochs', 15 if use_validation else 0)
     if args.zero_height_after_epochs < 0:
         parser.error('--zero-height-after-epochs must be nonnegative')
 
@@ -375,42 +467,46 @@ def main():
         logger.info('%s\n', pprint.pformat({**vars(args), 'ngpus': world_size}))
 
     size = (args.img_size, args.img_size)
-    dataset_kwargs = {'size': size}
-    if args.dataset == 'us3dwh':
-        dataset_class = US3DWH
-        dataset_kwargs['angle_unit'] = args.angle_unit
-        if args.hflip_prob > 0 and rank == 0:
-            logger.warning('Horizontal flip is disabled for us3dwh until the angle convention is specified.')
-    else:
-        dataset_class = US3D
-        dataset_kwargs.update(sampling_mode=args.sampling_mode, with_scale=args.mag_scale)
+    crop_kwargs = {
+        'height_crop_prob': args.height_crop_prob, 'max_depth': args.max_depth,
+        'height_crop_mid_first_prob': args.height_crop_mid_first_prob,
+    }
+    aug_kwargs = {'rotate90': args.rotate90, 'photometric_prob': args.photometric_prob}
+    if not use_validation:
+        from dataset.gamus import GAMUS
 
-    train_kwargs = dataset_kwargs.copy()
-    if args.dataset == 'us3d':
-        train_kwargs.update(rotate90=args.rotate90, photometric_prob=args.photometric_prob)
-    if args.height_crop_prob:
-        train_kwargs.update(
-            height_crop_prob=args.height_crop_prob, max_depth=args.max_depth,
-            height_crop_mid_first_prob=args.height_crop_mid_first_prob,
-        )
-    trainset = dataset_class(args.train_split, 'train', **train_kwargs)
-    val_kwargs = dict(dataset_kwargs, size=(args.val_img_size, args.val_img_size))
-    valset = dataset_class(args.val_split, 'val', **val_kwargs)
+        trainset = GAMUS(args.gamus_root, size, **crop_kwargs, **aug_kwargs)
+        valset = None
+    else:
+        if args.dataset == 'us3dwh':
+            dataset_class = US3DWH
+            dataset_kwargs = {'angle_unit': args.angle_unit}
+            train_kwargs = dataset_kwargs
+            if args.hflip_prob > 0 and rank == 0:
+                logger.warning('Horizontal flip is disabled for us3dwh until the angle convention is specified.')
+        else:
+            dataset_class = US3D
+            dataset_kwargs = {'sampling_mode': args.sampling_mode, 'with_scale': args.mag_scale}
+            train_kwargs = dict(dataset_kwargs, **crop_kwargs, **aug_kwargs)
+        trainset = dataset_class(args.train_split, 'train', size=size, **train_kwargs)
+        val_size = (args.val_img_size, args.val_img_size)
+        valset = dataset_class(args.val_split, 'val', size=val_size, **dataset_kwargs)
     trainsampler = torch.utils.data.distributed.DistributedSampler(
         trainset, num_replicas=world_size, rank=rank, shuffle=True
-    )
-    valsampler = torch.utils.data.distributed.DistributedSampler(
-        valset, num_replicas=world_size, rank=rank, shuffle=False, drop_last=False
     )
     trainloader = DataLoader(
         trainset, batch_size=args.bs, pin_memory=True, num_workers=args.num_workers,
         drop_last=True, sampler=trainsampler, persistent_workers=args.num_workers > 0,
     )
-    valloader = DataLoader(
-        valset, batch_size=1, pin_memory=True, num_workers=args.num_workers,
-        drop_last=False, sampler=valsampler, persistent_workers=args.num_workers > 0,
-        prefetch_factor=1 if args.num_workers > 0 else None,
-    )
+    if use_validation:
+        valsampler = torch.utils.data.distributed.DistributedSampler(
+            valset, num_replicas=world_size, rank=rank, shuffle=False, drop_last=False
+        )
+        valloader = DataLoader(
+            valset, batch_size=1, pin_memory=True, num_workers=args.num_workers,
+            drop_last=False, sampler=valsampler, persistent_workers=args.num_workers > 0,
+            prefetch_factor=1 if args.num_workers > 0 else None,
+        )
     start_batch = int(resume_checkpoint.get('next_batch', 0)) if resume_checkpoint else 0
     if not 0 <= start_batch < len(trainloader):
         parser.error('Invalid saved batch position or an empty training loader')
@@ -430,10 +526,11 @@ def main():
 
     if args.pretrained_from:
         load_pretrained_backbone(model, args.pretrained_from, logger)
-    elif resume_checkpoint is not None:
-        model.load_state_dict(extract_model_state(resume_checkpoint), strict=True)
+    elif weight_checkpoint is not None:
+        model.load_state_dict(extract_model_state(weight_checkpoint), strict=True)
         if rank == 0:
-            logger.info('Resumed model from %s', args.resume)
+            logger.info('Loaded model from %s', args.resume or args.init_from)
+    del init_checkpoint, weight_checkpoint
 
     freeze_structurally_unused_parameters(model)
     if args.freeze_backbone:
@@ -497,6 +594,7 @@ def main():
                     experiment_steps - args.decoder_lr_start_step,
                 )
         start_epoch = int(resume_checkpoint.get('epoch', -1)) + 1
+    if resume_checkpoint is not None and use_validation:
         saved_validation_min_depth = resume_checkpoint.get(
             'validation_min_depth', saved_args.get('min_depth', 'legacy')
         )
@@ -535,7 +633,10 @@ def main():
 
     if rank == 0:
         logger.info('Attention backend: %s', args.attention_backend)
-        if args.sampling_mode == 'native':
+        if not use_validation:
+            logger.info('Training: %d GAMUS tiles, native %dx%d crops, validation disabled',
+                        len(trainset), args.img_size, args.img_size)
+        elif args.sampling_mode == 'native':
             logger.info('Training: native %dx%d random crops; validation: native %dx%d tiles with %d px overlap',
                         args.img_size, args.img_size, args.val_img_size, args.val_img_size, args.val_tile_overlap)
             logger.info('Validation tile batch size: %d', args.val_tile_batch_size)
@@ -593,8 +694,8 @@ def main():
         crop_counts = torch.zeros(len(crop_bands), dtype=torch.long) if args.height_crop_prob else None
         train_min_depth = 0.0 if epoch >= args.zero_height_after_epochs else args.min_depth
         if rank == 0:
-            logger.info('Epoch %d: training min-depth %.3f m; validation min-depth 0.000 m',
-                        epoch + 1, train_min_depth)
+            logger.info('Epoch %d: training min-depth %.3f m%s', epoch + 1, train_min_depth,
+                        '; validation min-depth 0.000 m' if use_validation else '')
             writer.add_scalar('train/min_depth', train_min_depth, epoch * len(trainloader))
 
         for i, sample in enumerate(trainloader):
@@ -607,7 +708,7 @@ def main():
             depth = sample['depth'].to(device, non_blocking=True)
             valid_mask = sample['valid_mask'].to(device, non_blocking=True)
 
-            if args.dataset == 'us3d' and random.random() < args.hflip_prob:
+            if args.dataset != 'us3dwh' and random.random() < args.hflip_prob:
                 img = img.flip(-1)
                 depth = depth.flip(-1)
                 valid_mask = valid_mask.flip(-1)
@@ -712,77 +813,10 @@ def main():
                                     for band, count in zip(crop_bands, counts))
                 logger.info('Height crop choices epoch %d: %s', epoch + 1, summary)
 
-        model.eval()
-        metric_names = list(METRIC_NAMES)
-        if args.dataset == 'us3dwh':
-            metric_names += ['scale_log_mae', 'angle_mae_deg']
-        if args.mag_scale:
-            metric_names += ['mag_rmse_px', 'scale_mae_px_per_m']
-        metric_sums = {name: torch.zeros((), device=device) for name in metric_names}
-        metric_counts = {name: torch.zeros((), device=device) for name in metric_names}
-
-        for i, sample in enumerate(valloader):
-            img = sample['image'].to(device, non_blocking=True).float()
-            depth = sample['depth'].to(device, non_blocking=True)[0]
-            valid_mask = sample['valid_mask'].to(device, non_blocking=True)[0]
-            with torch.no_grad():
-                if args.sampling_mode == 'native':
-                    tiled = predict_height_tiled(
-                        model.module, img, args.val_img_size, args.val_tile_overlap,
-                        batch_size=args.val_tile_batch_size, return_mag_scale=args.mag_scale,
-                    )
-                    pred = (tiled['depth'] if args.mag_scale else tiled)[0]
-                else:
-                    outputs = model(img)
-                    pred = outputs['depth'] if args.dataset == 'us3dwh' else outputs
-                    pred = F.interpolate(
-                        pred[:, None], depth.shape[-2:], mode='bilinear', align_corners=True
-                    )[0, 0]
-
-            eval_mask = (
-                valid_mask.bool() & torch.isfinite(depth) & torch.isfinite(pred)
-                & (depth >= 0.0) & (depth <= args.max_depth)
-            )
-            current = eval_depth(pred[eval_mask], depth[eval_mask])
-            for name, value in current.items():
-                metric_sums[name] += value
-                metric_counts[name] += 1
-
-            if args.mag_scale:
-                scale_gt = sample['scale'].to(device)[0]
-                metric_sums['scale_mae_px_per_m'] += (tiled['scale'] - scale_gt).abs()
-                metric_counts['scale_mae_px_per_m'] += 1
-                if eval_mask.any():
-                    mag_error = tiled['mag'][0][eval_mask] - depth[eval_mask] * scale_gt
-                    metric_sums['mag_rmse_px'] += mag_error.square().mean().sqrt()
-                    metric_counts['mag_rmse_px'] += 1
-
-            if args.dataset == 'us3dwh':
-                scale_gt = sample['scale'].to(device)
-                angle_gt = sample['angle'].to(device)
-                metric_sums['scale_log_mae'] += torch.abs(
-                    outputs['scale'] - torch.log(scale_gt.clamp_min(1e-6))
-                ).mean()
-                metric_counts['scale_log_mae'] += 1
-                angle_diff = torch.atan2(
-                    torch.sin(outputs['angle'] - angle_gt),
-                    torch.cos(outputs['angle'] - angle_gt),
-                ).abs()
-                metric_sums['angle_mae_deg'] += torch.rad2deg(angle_diff).mean()
-                metric_counts['angle_mae_deg'] += 1
-
-            if writer is not None and i == 0:
-                image_vis = img[0].detach().cpu()
-                mean = torch.tensor([0.485, 0.456, 0.406])[:, None, None]
-                std = torch.tensor([0.229, 0.224, 0.225])[:, None, None]
-                image_vis = (image_vis * std + mean).clamp(0, 1)
-                writer.add_image('val/image', image_vis, epoch)
-                writer.add_image('val/pred_height_color', depth_to_colormap(pred.detach().cpu()), epoch)
-                writer.add_image('val/gt_height_color', depth_to_colormap(depth.detach().cpu()), epoch)
-
-        averages = reduce_metric_dict(metric_sums, metric_counts)
+        averages = validate_epoch(model, valloader, args, device, writer, epoch) if use_validation else {}
         if rank == 0:
-            logger.info('Validation epoch %d: %s', epoch + 1, pprint.pformat(averages))
+            if use_validation:
+                logger.info('Validation epoch %d: %s', epoch + 1, pprint.pformat(averages))
             logger.info('Mean training loss: %.5f', epoch_loss / max(epoch_batches, 1))
             if args.train_steps is not None:
                 logger.info('Experiment optimizer steps: %d / %d; next batch in current epoch: %d',
@@ -794,25 +828,27 @@ def main():
                 'model': model.module.state_dict(),
                 'optimizer': optimizer.state_dict(),
                 'epoch': epoch if next_batch == 0 else epoch - 1,
-                'best_rmse': min(best_rmse, averages.get('rmse', math.inf)),
-                'validation_min_depth': None,
-                'validation_inference': validation_inference,
                 'args': vars(args),
             }
+            if use_validation:
+                checkpoint.update(best_rmse=min(best_rmse, averages.get('rmse', math.inf)),
+                                  validation_min_depth=None, validation_inference=validation_inference)
             if args.train_steps is not None:
                 checkpoint.update(experiment_steps=experiment_steps, next_batch=next_batch,
-                                  validation_epoch=epoch + 1, world_size=world_size,
-                                  train_loader_batches=len(trainloader))
+                                  world_size=world_size, train_loader_batches=len(trainloader))
+                if use_validation:
+                    checkpoint['validation_epoch'] = epoch + 1
             save_checkpoint(checkpoint, os.path.join(args.save_path, 'latest.pth'))
-            if averages.get('rmse', math.inf) < best_rmse:
+            if use_validation and averages.get('rmse', math.inf) < best_rmse:
                 best_rmse = averages['rmse']
                 checkpoint['best_rmse'] = best_rmse
                 save_checkpoint(checkpoint, os.path.join(args.save_path, 'best.pth'))
                 logger.info('New best RMSE: %.4f', best_rmse)
 
-        best_tensor = torch.tensor(best_rmse, device=device)
-        dist.broadcast(best_tensor, src=0)
-        best_rmse = best_tensor.item()
+        if use_validation:
+            best_tensor = torch.tensor(best_rmse, device=device)
+            dist.broadcast(best_tensor, src=0)
+            best_rmse = best_tensor.item()
         if args.train_steps is not None and experiment_steps >= args.train_steps:
             break
 

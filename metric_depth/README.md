@@ -93,6 +93,33 @@ bash dist_train.sh
 ```
 
 
+### Train on GAMUS
+
+From the repository root, download the paired training RGB and height files with
+`curl` via the download script. Completed files of the expected size are skipped
+on subsequent runs.
+
+```bash
+python metric_depth/download_gamus.py /path/to/GAMUS
+```
+
+Train the RGB-to-height model with BerHu on native crops. GAMUS heights are read
+in meters. Negative and non-finite heights are masked, and zero heights are valid
+from the first epoch by default.
+
+```bash
+python -m pip install h5py
+torchrun --standalone --nproc-per-node=1 metric_depth/train.py \
+  --dataset gamus --gamus-root /path/to/GAMUS \
+  --encoder vitl --height-loss berhu --bs 2 --epochs 20 \
+  --init-from /path/to/us3d/best.pth --save-path exp/gamus_berhu
+```
+
+`--init-from` loads the model weights, including the height head, and starts a
+new optimizer. Use `--pretrained-from` instead when starting with encoder weights.
+GAMUS runs save `latest.pth` without validation. To resume, keep `--dataset gamus`
+and use `--resume exp/gamus_berhu/latest.pth` in place of `--init-from`.
+
 ## Citation
 
 If you find this project useful, please consider citing:
