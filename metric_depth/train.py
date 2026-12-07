@@ -17,7 +17,7 @@ import torch.backends.cudnn as cudnn
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch.optim import AdamW
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
 from dataset.us3d import US3D
@@ -38,7 +38,7 @@ parser = argparse.ArgumentParser(description='Depth Anything V2 for above-ground
 parser.add_argument('--encoder', default='vitl', choices=['vits', 'vitb', 'vitl', 'vitg'])
 parser.add_argument('--attention-backend', choices=['manual', 'sdpa'],
                     help='Fresh training defaults to the original attention; resume inherits the saved backend')
-parser.add_argument('--dataset', default='us3d', choices=['us3d', 'us3dwh', 'gamus'])
+parser.add_argument('--dataset', default='us3d', choices=['us3d', 'us3dwh', 'gamus', 'us3d-gamus'])
 parser.add_argument('--gamus-root', help='GAMUS directory containing images/train and heights/train')
 parser.add_argument('--train-split', default='dataset/splits/us3d/train.txt')
 parser.add_argument('--val-split', default='dataset/splits/us3d/val.txt')
@@ -294,6 +294,7 @@ def main():
     if sum(bool(path) for path in (args.pretrained_from, args.init_from, args.resume)) > 1:
         parser.error('--pretrained-from, --init-from and --resume are mutually exclusive')
     use_validation = args.dataset != 'gamus'
+    uses_gamus = args.dataset in {'gamus', 'us3d-gamus'}
     if args.resume_lr is not None:
         if not args.resume or not math.isfinite(args.resume_lr) or args.resume_lr <= 0:
             parser.error('--resume-lr requires --resume and a finite positive learning rate')
@@ -305,17 +306,18 @@ def main():
 
     resume_checkpoint = torch.load(args.resume, map_location='cpu') if args.resume else None
     saved_args = resume_checkpoint.get('args', {}) if resume_checkpoint is not None else {}
-    if resume_checkpoint is not None and (not use_validation or saved_args.get('dataset') == 'gamus'):
+    if resume_checkpoint is not None and (
+            uses_gamus or saved_args.get('dataset') in {'gamus', 'us3d-gamus'}):
         if args.dataset != saved_args.get('dataset'):
             parser.error('--resume must use the same dataset for GAMUS; use --init-from to transfer weights')
-    if not use_validation:
+    if uses_gamus:
         args.gamus_root = args.gamus_root or saved_args.get('gamus_root')
         if not args.gamus_root:
-            parser.error('--dataset gamus requires --gamus-root')
-        if args.reset_best:
+            parser.error('--dataset gamus or us3d-gamus requires --gamus-root')
+        if not use_validation and args.reset_best:
             parser.error('--reset-best requires validation')
     elif args.gamus_root:
-        parser.error('--gamus-root requires --dataset gamus')
+        parser.error('--gamus-root requires --dataset gamus or us3d-gamus')
     if args.train_steps is None:
         args.train_steps = saved_args.get('train_steps')
     experiment_steps = int(resume_checkpoint.get('experiment_steps', 0)) if resume_checkpoint else 0
@@ -407,11 +409,11 @@ def main():
         parser.error('--height-crop-mid-first-prob must be between 0 and 1')
     if args.height_crop_prob and args.sampling_mode != 'native':
         parser.error('--height-crop-prob requires --sampling-mode native')
-    if not use_validation and args.sampling_mode != 'native':
-        parser.error('--dataset gamus requires --sampling-mode native')
+    if uses_gamus and args.sampling_mode != 'native':
+        parser.error('GAMUS training requires --sampling-mode native')
     if args.sampling_mode == 'native':
         if args.dataset == 'us3dwh':
-            parser.error('Native crops require --dataset us3d or gamus')
+            parser.error('Native crops require --dataset us3d, gamus or us3d-gamus')
         if args.img_size < 14 or args.img_size % 14:
             parser.error('--img-size must be a positive multiple of 14 for native crops')
     if use_validation:
@@ -491,6 +493,11 @@ def main():
         trainset = dataset_class(args.train_split, 'train', size=size, **train_kwargs)
         val_size = (args.val_img_size, args.val_img_size)
         valset = dataset_class(args.val_split, 'val', size=val_size, **dataset_kwargs)
+        if args.dataset == 'us3d-gamus':
+            from dataset.gamus import GAMUS
+
+            gamus_trainset = GAMUS(args.gamus_root, size, **crop_kwargs, **aug_kwargs)
+            trainset = ConcatDataset([trainset, gamus_trainset])
     trainsampler = torch.utils.data.distributed.DistributedSampler(
         trainset, num_replicas=world_size, rank=rank, shuffle=True
     )
@@ -633,6 +640,9 @@ def main():
 
     if rank == 0:
         logger.info('Attention backend: %s', args.attention_backend)
+        if args.dataset == 'us3d-gamus':
+            logger.info('Training sources: %d US3D + %d GAMUS tiles; validation: US3D only',
+                        len(trainset.datasets[0]), len(trainset.datasets[1]))
         if not use_validation:
             logger.info('Training: %d GAMUS tiles, native %dx%d crops, validation disabled',
                         len(trainset), args.img_size, args.img_size)
