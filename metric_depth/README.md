@@ -120,6 +120,61 @@ new optimizer. Use `--pretrained-from` instead when starting with encoder weight
 GAMUS runs save `latest.pth` without validation. To resume, keep `--dataset gamus`
 and use `--resume exp/gamus_berhu/latest.pth` in place of `--init-from`.
 
+### Train on USSOCOM and GeoNRW
+
+From the repository root, install `rasterio`. The GDAL build used by Rasterio
+must include its `JP2OpenJPEG` driver to read GeoNRW orthophotos.
+
+```bash
+python -m pip install rasterio
+
+USSOCOM_ROOT=/path/to/USSOCOM
+aws s3 sync --no-sign-request \
+  s3://spacenet-dataset/Hosted-Datasets/Urban_3D_Challenge/01-Provisional_Train/Inputs/ \
+  "$USSOCOM_ROOT/Inputs/"
+
+GEONRW_ROOT=/path/to/GeoNRW
+GEONRW_DGM_ROOT=/path/to/DGM1
+mkdir -p "$GEONRW_ROOT"
+wget -c https://huggingface.co/datasets/torchgeo/geonrw/resolve/main/nrw_dataset.tar.gz
+tar -xzf nrw_dataset.tar.gz -C "$GEONRW_ROOT"
+python metric_depth/download_geonrw_dgm.py "$GEONRW_ROOT" "$GEONRW_DGM_ROOT"
+```
+
+USSOCOM uses aligned `*_RGB.tif`, `*_DSM.tif` and `*_DTM.tif` files.
+The same loader accepts a subset of complete triplets, for example only Tampa
+(`TAM_*`) when keeping Jacksonville separate from GeoPose validation.
+GeoNRW uses `<city>/*_rgb.jp2` and matching `*_dem.tif` files. Its published test
+cities (Düsseldorf, Herne and Neuss) are excluded. The DGM1 downloader fetches
+terrain tiles only for the local training tiles. It skips files that match the
+catalog size.
+
+Both loaders subtract terrain from the surface in meters on the original RGB
+grid. They mask NoData and heights below −0.5 m and set small negative residuals
+to zero. GeoNRW uses the three visible bands. The catalog DGM1 is current and
+uses DHHN2016. GeoNRW uses older DHHN92 surface elevations. The loader matches
+the horizontal grid and subtracts the stored heights directly, so differences
+between survey dates and vertical datums can remain. For terrain adjusted to
+match the source survey, supply aligned single-band GeoTIFFs named
+`<tile>_dgm.tif` under `--geonrw-dgm-root`.
+
+```bash
+# Both sources, with native crops and BerHu, without validation
+torchrun --standalone --nproc-per-node=1 metric_depth/train.py \
+  --dataset ussocom --ussocom-root "$USSOCOM_ROOT" \
+  --geonrw-root "$GEONRW_ROOT" --geonrw-dgm-root "$GEONRW_DGM_ROOT" \
+  --height-loss berhu --init-from /path/to/checkpoint.pth \
+  --save-path exp/ussocom_geonrw
+```
+
+Use only `--dataset ussocom --ussocom-root …` or
+`--dataset geonrw --geonrw-root … --geonrw-dgm-root …` to train on one of them.
+Add either source's root flags to `--dataset us3d`, `gamus`, or `us3d-gamus`
+to include it in a joint run. Mixed training samples tiles in proportion to
+each source's tile count. Runs with US3D keep the existing US3D validation.
+Runs without US3D save `latest.pth` without validation. Use
+`--init-from` to switch an existing checkpoint to a new mix of training datasets.
+
 ## Citation
 
 If you find this project useful, please consider citing:

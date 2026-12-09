@@ -3,6 +3,7 @@ matplotlib
 numpy
 opencv-python
 open3d
+rasterio
 tensorboard
 torch
 torchvision

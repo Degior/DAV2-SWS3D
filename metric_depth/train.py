@@ -38,8 +38,12 @@ parser = argparse.ArgumentParser(description='Depth Anything V2 for above-ground
 parser.add_argument('--encoder', default='vitl', choices=['vits', 'vitb', 'vitl', 'vitg'])
 parser.add_argument('--attention-backend', choices=['manual', 'sdpa'],
                     help='Fresh training defaults to the original attention; resume inherits the saved backend')
-parser.add_argument('--dataset', default='us3d', choices=['us3d', 'us3dwh', 'gamus', 'us3d-gamus'])
+parser.add_argument('--dataset', default='us3d',
+                    choices=['us3d', 'us3dwh', 'gamus', 'us3d-gamus', 'ussocom', 'geonrw'])
 parser.add_argument('--gamus-root', help='GAMUS directory containing images/train and heights/train')
+parser.add_argument('--ussocom-root', help='USSOCOM training Inputs directory or its parent')
+parser.add_argument('--geonrw-root', help='Extracted GeoNRW directory containing city directories')
+parser.add_argument('--geonrw-dgm-root', help='Directory with terrain tiles matching the GeoNRW training images')
 parser.add_argument('--train-split', default='dataset/splits/us3d/train.txt')
 parser.add_argument('--val-split', default='dataset/splits/us3d/val.txt')
 parser.add_argument('--freeze-backbone', action='store_true')
@@ -293,7 +297,7 @@ def main():
     args = parser.parse_args()
     if sum(bool(path) for path in (args.pretrained_from, args.init_from, args.resume)) > 1:
         parser.error('--pretrained-from, --init-from and --resume are mutually exclusive')
-    use_validation = args.dataset != 'gamus'
+    use_validation = args.dataset in {'us3d', 'us3dwh', 'us3d-gamus'}
     uses_gamus = args.dataset in {'gamus', 'us3d-gamus'}
     if args.resume_lr is not None:
         if not args.resume or not math.isfinite(args.resume_lr) or args.resume_lr <= 0:
@@ -306,18 +310,30 @@ def main():
 
     resume_checkpoint = torch.load(args.resume, map_location='cpu') if args.resume else None
     saved_args = resume_checkpoint.get('args', {}) if resume_checkpoint is not None else {}
+    for key in ('ussocom_root', 'geonrw_root', 'geonrw_dgm_root'):
+        setattr(args, key, getattr(args, key) or saved_args.get(key))
+    uses_geotiffs = bool(args.ussocom_root or args.geonrw_root)
     if resume_checkpoint is not None and (
-            uses_gamus or saved_args.get('dataset') in {'gamus', 'us3d-gamus'}):
-        if args.dataset != saved_args.get('dataset'):
-            parser.error('--resume must use the same dataset for GAMUS; use --init-from to transfer weights')
+            uses_gamus or uses_geotiffs or saved_args.get('dataset') in {'gamus', 'us3d-gamus'}):
+        if (args.dataset != saved_args.get('dataset')
+                or bool(args.ussocom_root) != bool(saved_args.get('ussocom_root'))
+                or bool(args.geonrw_root) != bool(saved_args.get('geonrw_root'))):
+            parser.error('--resume must use the same training datasets; use --init-from to transfer weights')
     if uses_gamus:
         args.gamus_root = args.gamus_root or saved_args.get('gamus_root')
         if not args.gamus_root:
             parser.error('--dataset gamus or us3d-gamus requires --gamus-root')
-        if not use_validation and args.reset_best:
-            parser.error('--reset-best requires validation')
     elif args.gamus_root:
         parser.error('--gamus-root requires --dataset gamus or us3d-gamus')
+    if args.dataset == 'ussocom' and not args.ussocom_root:
+        parser.error('--dataset ussocom requires --ussocom-root')
+    if args.dataset == 'geonrw' or args.geonrw_root or args.geonrw_dgm_root:
+        if not args.geonrw_root or not args.geonrw_dgm_root:
+            parser.error('GeoNRW requires both --geonrw-root and --geonrw-dgm-root')
+    if args.dataset == 'us3dwh' and uses_geotiffs:
+        parser.error('USSOCOM and GeoNRW provide height targets only and cannot be used with us3dwh')
+    if not use_validation and args.reset_best:
+        parser.error('--reset-best requires validation')
     if args.train_steps is None:
         args.train_steps = saved_args.get('train_steps')
     experiment_steps = int(resume_checkpoint.get('experiment_steps', 0)) if resume_checkpoint else 0
@@ -352,8 +368,8 @@ def main():
         parser.error('--mse-weight must be finite and nonnegative')
     if args.bs < 1 or args.micro_batch_size < 1 or args.bs % args.micro_batch_size:
         parser.error('--bs must be positive and divisible by --micro-batch-size')
-    if args.dataset != 'us3d' and args.height_loss != 'berhu':
-        parser.error('--height-loss l1-mse and l1-agl require --dataset us3d')
+    if (args.dataset != 'us3d' or uses_geotiffs) and args.height_loss != 'berhu':
+        parser.error('--height-loss l1-mse and l1-agl require training on US3D only')
     if args.micro_batch_size != args.bs and args.height_loss not in ACCUMULATING_HEIGHT_LOSSES:
         parser.error('Gradient accumulation requires --height-loss l1-mse or l1-agl')
     if args.height_loss == 'l1-agl':
@@ -409,11 +425,11 @@ def main():
         parser.error('--height-crop-mid-first-prob must be between 0 and 1')
     if args.height_crop_prob and args.sampling_mode != 'native':
         parser.error('--height-crop-prob requires --sampling-mode native')
-    if uses_gamus and args.sampling_mode != 'native':
-        parser.error('GAMUS training requires --sampling-mode native')
+    if (uses_gamus or uses_geotiffs) and args.sampling_mode != 'native':
+        parser.error('GAMUS, USSOCOM and GeoNRW require --sampling-mode native')
     if args.sampling_mode == 'native':
         if args.dataset == 'us3dwh':
-            parser.error('Native crops require --dataset us3d, gamus or us3d-gamus')
+            parser.error('--dataset us3dwh requires --sampling-mode resize')
         if args.img_size < 14 or args.img_size % 14:
             parser.error('--img-size must be a positive multiple of 14 for native crops')
     if use_validation:
@@ -474,12 +490,8 @@ def main():
         'height_crop_mid_first_prob': args.height_crop_mid_first_prob,
     }
     aug_kwargs = {'rotate90': args.rotate90, 'photometric_prob': args.photometric_prob}
-    if not use_validation:
-        from dataset.gamus import GAMUS
-
-        trainset = GAMUS(args.gamus_root, size, **crop_kwargs, **aug_kwargs)
-        valset = None
-    else:
+    trainsets = {}
+    if use_validation:
         if args.dataset == 'us3dwh':
             dataset_class = US3DWH
             dataset_kwargs = {'angle_unit': args.angle_unit}
@@ -490,14 +502,21 @@ def main():
             dataset_class = US3D
             dataset_kwargs = {'sampling_mode': args.sampling_mode, 'with_scale': args.mag_scale}
             train_kwargs = dict(dataset_kwargs, **crop_kwargs, **aug_kwargs)
-        trainset = dataset_class(args.train_split, 'train', size=size, **train_kwargs)
+        trainsets['US3D'] = dataset_class(args.train_split, 'train', size=size, **train_kwargs)
         val_size = (args.val_img_size, args.val_img_size)
         valset = dataset_class(args.val_split, 'val', size=val_size, **dataset_kwargs)
-        if args.dataset == 'us3d-gamus':
-            from dataset.gamus import GAMUS
+    if uses_gamus:
+        from dataset.gamus import GAMUS
 
-            gamus_trainset = GAMUS(args.gamus_root, size, **crop_kwargs, **aug_kwargs)
-            trainset = ConcatDataset([trainset, gamus_trainset])
+        trainsets['GAMUS'] = GAMUS(args.gamus_root, size, **crop_kwargs, **aug_kwargs)
+    if uses_geotiffs:
+        from dataset.surface_height import GeoNRW, USSOCOM
+
+        if args.ussocom_root:
+            trainsets['USSOCOM'] = USSOCOM(args.ussocom_root, size, **crop_kwargs, **aug_kwargs)
+        if args.geonrw_root:
+            trainsets['GeoNRW'] = GeoNRW(args.geonrw_root, args.geonrw_dgm_root, size, **crop_kwargs, **aug_kwargs)
+    trainset = ConcatDataset(list(trainsets.values())) if len(trainsets) > 1 else next(iter(trainsets.values()))
     trainsampler = torch.utils.data.distributed.DistributedSampler(
         trainset, num_replicas=world_size, rank=rank, shuffle=True
     )
@@ -640,12 +659,12 @@ def main():
 
     if rank == 0:
         logger.info('Attention backend: %s', args.attention_backend)
-        if args.dataset == 'us3d-gamus':
-            logger.info('Training sources: %d US3D + %d GAMUS tiles; validation: US3D only',
-                        len(trainset.datasets[0]), len(trainset.datasets[1]))
+        if uses_gamus or uses_geotiffs:
+            logger.info('Training sources: %s; validation: %s',
+                        ' + '.join(f'{name} ({len(dataset)} tiles)' for name, dataset in trainsets.items()),
+                        'US3D only' if use_validation else 'disabled')
         if not use_validation:
-            logger.info('Training: %d GAMUS tiles, native %dx%d crops, validation disabled',
-                        len(trainset), args.img_size, args.img_size)
+            logger.info('Training: native %dx%d random crops', args.img_size, args.img_size)
         elif args.sampling_mode == 'native':
             logger.info('Training: native %dx%d random crops; validation: native %dx%d tiles with %d px overlap',
                         args.img_size, args.img_size, args.val_img_size, args.val_img_size, args.val_tile_overlap)
