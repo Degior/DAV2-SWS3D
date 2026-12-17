@@ -28,17 +28,18 @@ import os
 from PIL import Image
 import torch
 
-from depth_anything_v2.dpt import DepthAnythingV2
+from depth_anything_v2.dpt import checkpoint_height_activation, height_model_class
+from run import MODEL_CONFIGS, extract_model_state
 
 
 def main():
     # Parse command-line arguments
     parser = argparse.ArgumentParser(description='Generate depth maps and point clouds from images.')
-    parser.add_argument('--encoder', default='vitl', type=str, choices=['vits', 'vitb', 'vitl', 'vitg'],
+    parser.add_argument('--encoder', type=str, choices=list(MODEL_CONFIGS),
                         help='Model encoder to use.')
     parser.add_argument('--load-from', default='', type=str, required=True,
                         help='Path to the pre-trained model weights.')
-    parser.add_argument('--max-depth', default=20, type=float,
+    parser.add_argument('--max-depth', type=float,
                         help='Maximum depth value for the depth map.')
     parser.add_argument('--img-path', type=str, required=True,
                         help='Path to the input image or directory containing images.')
@@ -54,17 +55,16 @@ def main():
     # Determine the device to use (CUDA, MPS, or CPU)
     DEVICE = 'cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu'
 
-    # Model configuration based on the chosen encoder
-    model_configs = {
-        'vits': {'encoder': 'vits', 'features': 64, 'out_channels': [48, 96, 192, 384]},
-        'vitb': {'encoder': 'vitb', 'features': 128, 'out_channels': [96, 192, 384, 768]},
-        'vitl': {'encoder': 'vitl', 'features': 256, 'out_channels': [256, 512, 1024, 1024]},
-        'vitg': {'encoder': 'vitg', 'features': 384, 'out_channels': [1536, 1536, 1536, 1536]}
-    }
-
-    # Initialize the DepthAnythingV2 model with the specified configuration
-    depth_anything = DepthAnythingV2(**{**model_configs[args.encoder], 'max_depth': args.max_depth})
-    depth_anything.load_state_dict(torch.load(args.load_from, map_location='cpu'))
+    checkpoint = torch.load(args.load_from, map_location='cpu')
+    saved = checkpoint.get('args', {})
+    state = extract_model_state(checkpoint)
+    depth_anything = height_model_class(state)(
+        **MODEL_CONFIGS[args.encoder or saved.get('encoder', 'vitl')],
+        max_depth=args.max_depth if args.max_depth is not None else saved.get('max_depth', 20),
+        height_activation=checkpoint_height_activation(checkpoint),
+    )
+    depth_anything.load_state_dict(state, strict=True)
+    del checkpoint, state
     depth_anything = depth_anything.to(DEVICE).eval()
 
     # Get the list of image files to process

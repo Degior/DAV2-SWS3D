@@ -1,5 +1,48 @@
 # Depth Anything V2 for Metric Depth Estimation
 
+## US3D fold 5 CNN refinement
+
+From `metric_depth`, submit the two independent Slurm jobs with
+
+```bash
+bash run_cnn_refinement.sh control
+bash run_cnn_refinement.sh cnn
+```
+
+Each job requests eight A100s and runs 8,000 updates with global batch 64.
+Both start with the full Base-1488 weights and a fresh AdamW optimizer. They
+use native 518 crops, L1 + AGL, zero heights from the start, seed 42, backbone
+LR 5e-7 and DPT LR 5e-6. The launcher checks the split and extracts the
+training-city statistics from the source checkpoint. Set `CNN_PYTHON` to
+override `../depth/bin/python` or `CNN_BASE` to relocate the checkpoint.
+Logs go to `logs/` and each run writes `exp/refine_<arm>_<job_id>/`.
+
+The candidate adds `--cnn-refinement --cnn-lr 1e-4`. Its normalized RGB path
+uses 16, 32 and 64 channels at full, half and quarter resolution. A projection
+of the DPT features joins the quarter-resolution path. Two upsampling stages
+fuse the RGB skips. The last convolution starts at zero and predicts a scalar
+correction before Softplus. A standard Softplus checkpoint can initialize
+this model with `--init-from`. To continue an interrupted run, replace
+`--init-from` with `--resume <run>/latest.pth` in the same training command,
+keeping the batch, steps and dataset settings. Resume restores the architecture
+and optimizer. The CNN is optional and incompatible with auxiliary heads.
+
+Compare `latest.pth` at 8,000 steps for both arms. Report `best.pth` separately.
+Run the following inside a GPU allocation for each completed run, with
+`RUN` set to its output directory.
+
+```bash
+../depth/bin/python -u collect_height_stats.py --checkpoint "$RUN/latest.pth" \
+  --val-split dataset/splits/us3d/val_fold5.txt --edge-jump 3 --no-figures \
+  --output "$RUN/stats_latest"
+```
+
+Check `summary.json` for `complete_split`, 592 validation images and the model
+class. Compare `height_groups.all_valid.mean_per_image` and `edge_groups`.
+The four distance bands use both endpoints of horizontal or vertical GT jumps
+of at least 3 m. Distances are in pixels. The squared-error shares pool pixels.
+Run CPU tests with `python -m unittest discover -s tests -p test_cnn_refinement.py`.
+
 ![teaser](./assets/compare_zoedepth.png)
 
 We here provide a simple codebase to fine-tune our Depth Anything V2 pre-trained encoder for metric depth estimation. Built on our powerful encoder, we use a simple DPT head to regress the depth. We fine-tune our pre-trained encoder on synthetic Hypersim / Virtual KITTI datasets for indoor / outdoor metric depth estimation, respectively.

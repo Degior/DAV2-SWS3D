@@ -85,7 +85,8 @@ def main():
     parser.add_argument('--resize-whole-image', action='store_true',
                         help='use the previous whole-image resizing method')
     parser.add_argument('--outdir', default='./vis_height')
-    parser.add_argument('--encoder', default='vitl', choices=list(MODEL_CONFIGS))
+    parser.add_argument('--encoder', choices=list(MODEL_CONFIGS),
+                        help='Defaults to the checkpoint encoder, or vitl for bare weights')
     parser.add_argument('--attention-backend', choices=['manual', 'sdpa'],
                         help='Defaults to the checkpoint backend, or original attention for legacy weights')
     parser.add_argument('--load-from', required=True)
@@ -111,6 +112,7 @@ def main():
     )
     checkpoint = torch.load(args.load_from, map_location='cpu')
     saved_args = checkpoint.get('args', {}) if isinstance(checkpoint, dict) else {}
+    args.encoder = args.encoder or saved_args.get('encoder', 'vitl')
     saved_activation = checkpoint_height_activation(checkpoint)
     if saved_args and args.height_activation is not None and args.height_activation != saved_activation:
         parser.error('--height-activation must match checkpoint args')

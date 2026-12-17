@@ -34,6 +34,25 @@ def height_masks(target, valid):
     }
 
 
+def height_edge_masks(target, valid, jump):
+    """Euclidean distances from both sides of valid 4-neighbour GT jumps."""
+    gt = target.cpu().numpy()
+    mask = valid.cpu().numpy()
+    edges = np.zeros_like(mask)
+    for z, m, out in ((gt, mask, edges), (gt.T, mask.T, edges.T)):
+        # Allow for centimetres converted to float32 metres.
+        pair = m[:, 1:] & m[:, :-1] & (np.abs(np.diff(z, axis=1)) >= jump - 3e-5)
+        out[:, 1:] |= pair
+        out[:, :-1] |= pair
+    dist = (cv2.distanceTransform((~edges).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+            if edges.any() else np.full(gt.shape, np.inf, dtype=np.float32))
+    distance = torch.from_numpy(dist).to(target.device)
+    return {'0-2': valid & (distance <= 2),
+            '(2,5]': valid & (distance > 2) & (distance <= 5),
+            '(5,10]': valid & (distance > 5) & (distance <= 10),
+            '>10': valid & (distance > 10)}
+
+
 def spatial_masks(shape, tile_size, overlap, device, band=8):
     height, width = shape
     ys = torch.arange(height, device=device)
@@ -237,8 +256,11 @@ def main():
     parser.add_argument('--random-examples', type=int, default=3)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--no-figures', action='store_true')
+    parser.add_argument('--edge-jump', type=float, help='Also group pixels by distance to GT jumps in metres')
     parser.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     args = parser.parse_args()
+    if args.edge_jump is not None and not 0.01 <= args.edge_jump <= 250:
+        parser.error('--edge-jump must be between 0.01 and 250 m')
     if args.tile_batch_size < 1 or min(args.num_workers, args.max_images, args.worst, args.random_examples) < 0:
         parser.error('Expected positive tile batch size and nonnegative worker/image counts')
     if args.device == 'cuda' and not torch.cuda.is_available():
@@ -272,6 +294,7 @@ def main():
             metadata[key] = checkpoint[key]
     state = extract_model_state(checkpoint)
     model_class = height_model_class(state)
+    metadata['model_class'] = model_class.__name__
     model = model_class(**MODEL_CONFIGS[config['encoder']], max_depth=config['max_depth'],
                         height_activation=config['height_activation'])
     model.load_state_dict(state, strict=True)
@@ -287,6 +310,7 @@ def main():
                         prefetch_factor=1 if args.num_workers else None)
     groups = {name: Statistics() for name in ['all_valid'] + HEIGHT_GROUPS}
     cities, spatial, records = {}, {}, []
+    edges = {}
     print(json.dumps(metadata, indent=2), flush=True)
     with (output / 'per_image.jsonl').open('w', encoding='utf-8') as file:
         for index, sample in zip(selected, loader):
@@ -305,6 +329,11 @@ def main():
                 else:
                     record['height_groups'][name] = current
             city = Path(image_path).stem.split('_')[0]
+            if args.edge_jump is not None:
+                record['edge_groups'] = {}
+                for band, mask in height_edge_masks(target, valid, args.edge_jump).items():
+                    record['edge_groups'][band] = edges.setdefault(band, Statistics()).update(
+                        prediction, target, mask)
             cities.setdefault(city, Statistics()).update(prediction, target, valid)
             if config['sampling_mode'] == 'native':
                 for name, mask in spatial_masks(target.shape, config['img_size'],
@@ -324,6 +353,10 @@ def main():
                                 for name, group in groups.items()},
               'cities': {name: group.report() for name, group in cities.items()},
               'spatial_groups': {name: group.report() for name, group in spatial.items()}}
+    if edges:
+        report['edge_jump_m'] = args.edge_jump
+        report['edge_groups'] = {name: group.report(total.sums['squared_error'])
+                                 for name, group in edges.items()}
     rankings = {key: sorted(records, key=lambda r: r['all_valid']['metrics'].get(key, -math.inf), reverse=True)
                 for key in ('rmse', 'mae', 'rmse_log')}
     (output / 'summary.json').write_text(json.dumps(report, indent=2, allow_nan=False), encoding='utf-8')

@@ -23,7 +23,8 @@ from torch.utils.tensorboard import SummaryWriter
 from dataset.us3d import US3D
 from dataset.us3d_with_heads import US3DWH
 from depth_anything_v2.dpt import (
-    DepthAnythingV2, DepthAnythingV2MagScale, DepthAnythingV2withHeads, checkpoint_height_activation,
+    DepthAnythingV2, DepthAnythingV2CNNRefinement, DepthAnythingV2MagScale, DepthAnythingV2withHeads,
+    checkpoint_height_activation, height_model_class,
 )
 from depth_anything_v2.dinov2_layers.attention import set_attention_backend
 from prepare_agl_city_stats import us3d_city, validate_agl_city_stats
@@ -35,7 +36,8 @@ from util.utils import depth_to_colormap, init_log
 
 
 parser = argparse.ArgumentParser(description='Depth Anything V2 for above-ground height estimation')
-parser.add_argument('--encoder', default='vitl', choices=['vits', 'vitb', 'vitl', 'vitg'])
+parser.add_argument('--encoder', choices=['vits', 'vitb', 'vitl', 'vitg'],
+                    help='Defaults to the checkpoint encoder for initialization/resume, otherwise vitl')
 parser.add_argument('--attention-backend', choices=['manual', 'sdpa'],
                     help='Fresh training defaults to the original attention; resume inherits the saved backend')
 parser.add_argument('--dataset', default='us3d',
@@ -88,6 +90,10 @@ parser.add_argument('--agl-height-weights', nargs=3, type=float, metavar=('LOW',
                     help='AGL numerator weights for GT <5, 5-20 and >=20 m, normalized per city; default: 1 1 1')
 parser.add_argument('--mag-scale', action=argparse.BooleanOptionalAction,
                     help='Train MAG and scale with native US3D crops and l1-agl; resume inherits the setting')
+parser.add_argument('--cnn-refinement', action=argparse.BooleanOptionalAction,
+                    help='Refine height logits with a multiscale RGB CNN; resume inherits the architecture')
+parser.add_argument('--cnn-lr', type=float,
+                    help='CNN refinement learning rate (default: 1e-4; resume restores the optimizer state)')
 parser.add_argument('--num-workers', default=4, type=int)
 parser.add_argument('--lr', default=5e-6, type=float)
 parser.add_argument('--lr-scheduler', default='constant', choices=['constant', 'poly'])
@@ -166,6 +172,15 @@ def load_pretrained_backbone(model, path, logger):
     )
 
 
+def load_model_weights(model, checkpoint, *, initialize=False):
+    state = extract_model_state(checkpoint)
+    if (initialize and isinstance(model, DepthAnythingV2CNNRefinement)
+            and height_model_class(state) is DepthAnythingV2):
+        state.update({key: value for key, value in model.state_dict().items()
+                      if key.startswith('depth_head.cnn_refinement.')})
+    model.load_state_dict(state, strict=True)
+
+
 def build_optimizer(model, args):
     groups = []
     if not args.freeze_backbone:
@@ -175,10 +190,14 @@ def build_optimizer(model, args):
             'name': 'backbone',
         })
     groups.append({
-        'params': list(model.depth_head.parameters()),
+        'params': [param for name, param in model.depth_head.named_parameters()
+                   if not name.startswith('cnn_refinement.')],
         'lr': args.lr * 10.0,
         'name': 'depth_head',
     })
+    if model.depth_head.cnn_refinement is not None:
+        groups.append({'params': list(model.depth_head.cnn_refinement.parameters()),
+                       'lr': args.cnn_lr, 'name': 'cnn_refinement'})
     if args.dataset == 'us3dwh' or args.mag_scale:
         params = list(model.scale_head.parameters())
         if args.dataset == 'us3dwh':
@@ -310,6 +329,25 @@ def main():
 
     resume_checkpoint = torch.load(args.resume, map_location='cpu') if args.resume else None
     saved_args = resume_checkpoint.get('args', {}) if resume_checkpoint is not None else {}
+    saved_cnn = (resume_checkpoint is not None
+                 and height_model_class(extract_model_state(resume_checkpoint)) is DepthAnythingV2CNNRefinement)
+    if args.cnn_refinement is None:
+        args.cnn_refinement = saved_cnn
+    elif resume_checkpoint is not None and args.cnn_refinement != saved_cnn:
+        parser.error('--cnn-refinement must match the resumed checkpoint architecture')
+    if args.cnn_lr is not None and not args.cnn_refinement:
+        parser.error('--cnn-lr requires --cnn-refinement')
+    if saved_cnn:
+        if 'optimizer' not in resume_checkpoint:
+            parser.error('CNN refinement resume requires a checkpoint with an optimizer state')
+        saved_cnn_lr = saved_args.get('cnn_lr', 1e-4)
+        if args.cnn_lr is not None and args.cnn_lr != saved_cnn_lr:
+            parser.error('--cnn-lr must match the resumed checkpoint')
+        args.cnn_lr = saved_cnn_lr
+    elif args.cnn_refinement and args.cnn_lr is None:
+        args.cnn_lr = 1e-4
+    if args.cnn_refinement and (not math.isfinite(args.cnn_lr) or args.cnn_lr <= 0):
+        parser.error('--cnn-lr must be finite and positive')
     for key in ('ussocom_root', 'geonrw_root', 'geonrw_dgm_root'):
         setattr(args, key, getattr(args, key) or saved_args.get(key))
     uses_geotiffs = bool(args.ussocom_root or args.geonrw_root)
@@ -360,6 +398,8 @@ def main():
         parser.error('--mag-scale must match the resumed checkpoint architecture')
     if args.mag_scale and (args.dataset != 'us3d' or args.height_loss != 'l1-agl'):
         parser.error('--mag-scale requires --dataset us3d --height-loss l1-agl')
+    if args.cnn_refinement and (args.mag_scale or args.dataset == 'us3dwh'):
+        parser.error('--cnn-refinement requires a height-only model')
     if args.mse_weight is None:
         args.mse_weight = saved_args.get('mse_weight', 0.05)
     if args.micro_batch_size is None:
@@ -457,11 +497,18 @@ def main():
         if args.height_activation is not None and args.height_activation != saved_activation:
             parser.error('--height-activation must match the checkpoint')
         checkpoint_args = weight_checkpoint.get('args', {})
+        saved_encoder = checkpoint_args.get('encoder')
+        if args.encoder and saved_encoder and args.encoder != saved_encoder:
+            parser.error('--encoder must match the checkpoint')
+        args.encoder = args.encoder or saved_encoder
         if 'max_depth' in checkpoint_args and args.max_depth != checkpoint_args['max_depth']:
             parser.error('--max-depth must match the checkpoint')
         args.height_activation = saved_activation
     else:
-        args.height_activation = args.height_activation or 'sigmoid'
+        args.height_activation = args.height_activation or ('softplus' if args.cnn_refinement else 'sigmoid')
+    args.encoder = args.encoder or 'vitl'
+    if args.cnn_refinement and args.height_activation != 'softplus':
+        parser.error('--cnn-refinement requires Softplus height activation')
     if args.zero_height_after_epochs is None:
         args.zero_height_after_epochs = saved_args.get('zero_height_after_epochs', 15 if use_validation else 0)
     if args.zero_height_after_epochs < 0:
@@ -546,6 +593,8 @@ def main():
         model_class = DepthAnythingV2MagScale
     elif args.dataset == 'us3dwh':
         model_class = DepthAnythingV2withHeads
+    elif args.cnn_refinement:
+        model_class = DepthAnythingV2CNNRefinement
     model = model_class(**{**MODEL_CONFIGS[args.encoder], 'max_depth': args.max_depth,
                            'height_activation': args.height_activation})
     set_attention_backend(model, args.attention_backend)
@@ -553,7 +602,7 @@ def main():
     if args.pretrained_from:
         load_pretrained_backbone(model, args.pretrained_from, logger)
     elif weight_checkpoint is not None:
-        model.load_state_dict(extract_model_state(weight_checkpoint), strict=True)
+        load_model_weights(model, weight_checkpoint, initialize=bool(args.init_from))
         if rank == 0:
             logger.info('Loaded model from %s', args.resume or args.init_from)
     del init_checkpoint, weight_checkpoint
@@ -604,7 +653,8 @@ def main():
             optimizer.load_state_dict(resume_checkpoint['optimizer'])
             if args.resume_lr is not None:
                 for group, lr in zip(optimizer.param_groups, configured_lrs):
-                    group['lr'] = lr
+                    if group.get('name') != 'cnn_refinement':
+                        group['lr'] = lr
             if args.resume_decoder_lr is not None:
                 decoder_group = next(group for group in optimizer.param_groups if group['name'] == 'depth_head')
                 same_ramp = (args.resume_decoder_lr == saved_args.get('resume_decoder_lr')
@@ -710,9 +760,13 @@ def main():
     def update_learning_rate(cur_iter):
         if args.lr_scheduler == 'constant':
             return
-        lr = args.lr * (1 - cur_iter / max(total_iters, 1)) ** 0.9
+        factor = (1 - cur_iter / max(total_iters, 1)) ** 0.9
+        lr = args.lr * factor
         for group in optimizer.param_groups:
-            group['lr'] = lr if group['name'] == 'backbone' else lr * 10.0
+            if group['name'] == 'cnn_refinement':
+                group['lr'] = args.cnn_lr * factor
+            else:
+                group['lr'] = lr if group['name'] == 'backbone' else lr * 10.0
 
     crop_bands = ('uniform', '5-20m', '20m+', 'fallback')
     for epoch in range(start_epoch, args.epochs):

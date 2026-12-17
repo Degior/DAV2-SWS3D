@@ -11,7 +11,11 @@ from .util.transform import Resize, NormalizeImage, PrepareForNet
 
 def checkpoint_height_activation(checkpoint):
     args = checkpoint.get('args', {}) if isinstance(checkpoint, dict) else {}
-    activation = args.get('height_activation', 'sigmoid')
+    activation = args.get('height_activation')
+    if activation is None:
+        state = checkpoint.get('model', checkpoint) if isinstance(checkpoint, dict) else {}
+        cnn = any(k.removeprefix('module.').startswith('depth_head.cnn_refinement.') for k in state)
+        activation = 'softplus' if cnn else 'sigmoid'
     if activation not in ('sigmoid', 'softplus'):
         raise ValueError(f'Unsupported checkpoint height activation: {activation}')
     return activation
@@ -41,6 +45,43 @@ class ConvBlock(nn.Module):
 
     def forward(self, x):
         return self.conv_block(x)
+
+
+class CNNHeightRefinement(nn.Module):
+    """Fuse pre-upsampling DPT features with a fine-to-coarse pyramid of normalized RGB."""
+    def __init__(self, dpt_channels):
+        super().__init__()
+        self.rgb_full = self._block(3, 16)
+        self.rgb_half = self._block(16, 32, stride=2)
+        self.rgb_quarter = self._block(32, 64, stride=2)
+        self.dpt_projection = nn.Conv2d(dpt_channels, 64, kernel_size=1)
+        self.fuse_quarter = self._block(128, 64)
+        self.fuse_half = self._block(96, 32)
+        self.fuse_full = self._block(48, 16)
+        self.output = nn.Conv2d(16, 1, kernel_size=1)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    @staticmethod
+    def _block(in_channels, out_channels, stride=1):
+        return nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1, stride=stride),
+            nn.ReLU(inplace=True),
+        )
+
+    @staticmethod
+    def _fuse(features, skip, block):
+        features = F.interpolate(features, size=skip.shape[-2:], mode='bilinear', align_corners=False)
+        return block(torch.cat((features, skip), dim=1))
+
+    def forward(self, rgb, shared):
+        full = self.rgb_full(rgb)
+        half = self.rgb_half(full)
+        quarter = self.rgb_quarter(half)
+        features = self._fuse(self.dpt_projection(shared), quarter, self.fuse_quarter)
+        features = self._fuse(features, half, self.fuse_half)
+        features = self._fuse(features, full, self.fuse_full)
+        return self.output(features)
 
 
 class DPTHead(nn.Module):
@@ -126,8 +167,9 @@ class DPTHead(nn.Module):
         )
 
         self.mag_head = nn.Conv2d(head_features_1 // 2, 1, kernel_size=3, padding=1) if predict_mag else None
+        self.cnn_refinement = None
 
-    def forward(self, out_features, patch_h, patch_w):
+    def forward(self, out_features, patch_h, patch_w, rgb=None):
         out = []
         for i, x in enumerate(out_features):
             if self.use_clstoken:
@@ -159,7 +201,13 @@ class DPTHead(nn.Module):
         shared = self.scratch.output_conv1(path_1)
         size = (patch_h * 14, patch_w * 14)
         depth_features = F.interpolate(shared, size, mode="bilinear", align_corners=True)
-        depth = self.scratch.output_conv2(depth_features)
+        output_conv = self.scratch.output_conv2
+        if self.cnn_refinement is None:
+            depth = output_conv(depth_features)
+        else:
+            # Keep the original output_conv2 state keys for strict Base checkpoint transfer.
+            logits = output_conv[2](output_conv[1](output_conv[0](depth_features)))
+            depth = output_conv[3](logits + self.cnn_refinement(rgb, shared))
         if self.mag_head is None:
             return depth
 
@@ -249,6 +297,19 @@ class DepthAnythingV2(nn.Module):
         image = image.to(next(self.parameters()).device)
 
         return image, (h, w)
+
+
+class DepthAnythingV2CNNRefinement(DepthAnythingV2):
+    def __init__(self, *args, height_activation='softplus', **kwargs):
+        if height_activation != 'softplus':
+            raise ValueError('CNN height refinement requires Softplus height activation')
+        super().__init__(*args, height_activation=height_activation, **kwargs)
+        with torch.random.fork_rng(devices=[]):
+            self.depth_head.cnn_refinement = CNNHeightRefinement(self.depth_head.scratch.output_conv1.out_channels)
+
+    def forward(self, x):
+        patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
+        return self._height(self.depth_head(self._encode(x), patch_h, patch_w, rgb=x))
 
 
 class AttnPool1D(nn.Module):
@@ -356,6 +417,8 @@ def height_model_class(state):
         return DepthAnythingV2MagScale
     if any(key.startswith(('scale_head.', 'angle_head.')) for key in state):
         return DepthAnythingV2withHeads
+    if any(key.startswith('depth_head.cnn_refinement.') for key in state):
+        return DepthAnythingV2CNNRefinement
     return DepthAnythingV2
 
 
