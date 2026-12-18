@@ -14,7 +14,8 @@ def checkpoint_height_activation(checkpoint):
     activation = args.get('height_activation')
     if activation is None:
         state = checkpoint.get('model', checkpoint) if isinstance(checkpoint, dict) else {}
-        cnn = any(k.removeprefix('module.').startswith('depth_head.cnn_refinement.') for k in state)
+        cnn = any(k.removeprefix('module.').startswith(
+            ('depth_head.cnn_refinement.', 'depth_head.cnn_fusion.')) for k in state)
         activation = 'softplus' if cnn else 'sigmoid'
     if activation not in ('sigmoid', 'softplus'):
         raise ValueError(f'Unsupported checkpoint height activation: {activation}')
@@ -168,6 +169,7 @@ class DPTHead(nn.Module):
 
         self.mag_head = nn.Conv2d(head_features_1 // 2, 1, kernel_size=3, padding=1) if predict_mag else None
         self.cnn_refinement = None
+        self.cnn_fusion = None
 
     def forward(self, out_features, patch_h, patch_w, rgb=None):
         out = []
@@ -192,6 +194,13 @@ class DPTHead(nn.Module):
         layer_2_rn = self.scratch.layer2_rn(layer_2)
         layer_3_rn = self.scratch.layer3_rn(layer_3)
         layer_4_rn = self.scratch.layer4_rn(layer_4)
+
+        if self.cnn_fusion is not None:
+            cnn_features = self.cnn_fusion(rgb)
+            layer_1_rn, layer_2_rn, layer_3_rn, layer_4_rn = [
+                dpt + F.interpolate(cnn, size=dpt.shape[-2:], mode='bilinear', align_corners=False)
+                for dpt, cnn in zip((layer_1_rn, layer_2_rn, layer_3_rn, layer_4_rn), cnn_features)
+            ]
 
         path_4 = self.scratch.refinenet4(layer_4_rn, size=layer_3_rn.shape[2:])
         path_3 = self.scratch.refinenet3(path_4, layer_3_rn, size=layer_2_rn.shape[2:])
@@ -312,6 +321,21 @@ class DepthAnythingV2CNNRefinement(DepthAnythingV2):
         return self._height(self.depth_head(self._encode(x), patch_h, patch_w, rgb=x))
 
 
+class DepthAnythingV2CNNFusion(DepthAnythingV2):
+    def __init__(self, *args, height_activation='softplus', **kwargs):
+        if height_activation != 'softplus':
+            raise ValueError('CNN feature fusion requires Softplus height activation')
+        super().__init__(*args, height_activation=height_activation, **kwargs)
+        from .cnn_fusion import CNNFeatureFusion
+
+        with torch.random.fork_rng(devices=[]):
+            self.depth_head.cnn_fusion = CNNFeatureFusion(self.depth_head.scratch.layer1_rn.out_channels)
+
+    def forward(self, x):
+        patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
+        return self._height(self.depth_head(self._encode(x), patch_h, patch_w, rgb=x))
+
+
 class AttnPool1D(nn.Module):
     def __init__(self, dim):
         super().__init__()
@@ -419,6 +443,8 @@ def height_model_class(state):
         return DepthAnythingV2withHeads
     if any(key.startswith('depth_head.cnn_refinement.') for key in state):
         return DepthAnythingV2CNNRefinement
+    if any(key.startswith('depth_head.cnn_fusion.') for key in state):
+        return DepthAnythingV2CNNFusion
     return DepthAnythingV2
 
 

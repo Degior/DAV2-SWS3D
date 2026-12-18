@@ -1,5 +1,38 @@
 # Depth Anything V2 for Metric Depth Estimation
 
+## Monocular DPT feature fusion
+
+`--cnn-fusion` adds an EdgeNeXt-S USI feature pyramid to the four DPT decoder
+inputs before the coarse-to-fine fusion blocks. It consumes one RGB image and
+predicts AGL in metres. The new projections start at zero, preserving a plain
+Softplus model's initial predictions. The existing encoder and DPT remain
+trainable. This is a monocular adaptation of hybrid feature extraction, with
+no stereo pair, disparity volume, or recurrent refinement.
+
+Install `timm==1.0.22` in the CUDA environment. Obtain `edgenext_small_usi.pth`
+from the [official EdgeNeXt v1.1 release](https://github.com/mmaaz60/EdgeNeXt/releases/download/v1.1/edgenext_small_usi.pth)
+and put it in `../checkpoints/`. The verified SHA256 is
+`fdff32c37820b81f73b881f32994ae2bffca391dd15c31c33893ae6b1e8534d6`.
+Only initial training loads this local file; model construction never downloads
+weights. Resume and inference restore the CNN from the full model checkpoint.
+
+From `metric_depth`, use `bash run_cnn_fusion.sh fusion` for the candidate alone,
+or `bash run_cnn_fusion.sh both` for control followed by fusion with an
+`afterok` dependency. The two arms use the same Base-1488 weights and fresh
+optimizers, 8 A100s, global batch 64, native 518, L1 + AGL and 8,000 updates.
+Each job requests 48 CPUs, 80 GB RAM and a 20-hour limit. Logs go to `logs/` and
+outputs to `exp/cnn_fusion_<arm>_<job_id>/`. Set `FUSION_PYTHON`, `FUSION_BASE`
+or `FUSION_WEIGHTS` to override the paths. The CNN is initialized from ImageNet
+weights and remains trainable: backbone LR 1e-5, new projection LR 1e-4. DINO
+and DPT LRs remain 5e-7 and 5e-6. Compare `latest.pth` at equal step counts.
+
+For a manual initial command, combine `--init-from <plain-base-checkpoint>`
+with `--cnn-fusion --cnn-pretrained <edgenext-file>`. To resume, use
+`--resume <fusion-run>/latest.pth` with the same experiment settings and omit
+`--cnn-pretrained`; the architecture and CNN learning rates are inherited.
+For statistics, use `collect_height_stats.py --edge-jump 3` as for the earlier
+refinement model. All model weights are embedded in the resulting checkpoint.
+
 ## US3D fold 5 CNN refinement
 
 From `metric_depth`, submit the two independent Slurm jobs with

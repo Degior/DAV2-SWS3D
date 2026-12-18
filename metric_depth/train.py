@@ -23,7 +23,8 @@ from torch.utils.tensorboard import SummaryWriter
 from dataset.us3d import US3D
 from dataset.us3d_with_heads import US3DWH
 from depth_anything_v2.dpt import (
-    DepthAnythingV2, DepthAnythingV2CNNRefinement, DepthAnythingV2MagScale, DepthAnythingV2withHeads,
+    DepthAnythingV2, DepthAnythingV2CNNFusion, DepthAnythingV2CNNRefinement,
+    DepthAnythingV2MagScale, DepthAnythingV2withHeads,
     checkpoint_height_activation, height_model_class,
 )
 from depth_anything_v2.dinov2_layers.attention import set_attention_backend
@@ -92,8 +93,13 @@ parser.add_argument('--mag-scale', action=argparse.BooleanOptionalAction,
                     help='Train MAG and scale with native US3D crops and l1-agl; resume inherits the setting')
 parser.add_argument('--cnn-refinement', action=argparse.BooleanOptionalAction,
                     help='Refine height logits with a multiscale RGB CNN; resume inherits the architecture')
+parser.add_argument('--cnn-fusion', action=argparse.BooleanOptionalAction,
+                    help='Fuse a pretrained EdgeNeXt-S pyramid into the monocular DPT decoder')
+parser.add_argument('--cnn-pretrained', help='Local EdgeNeXt-S USI weights for initial CNN fusion training')
+parser.add_argument('--cnn-backbone-lr', type=float,
+                    help='Pretrained EdgeNeXt LR (default: 1e-5; resume restores the optimizer state)')
 parser.add_argument('--cnn-lr', type=float,
-                    help='CNN refinement learning rate (default: 1e-4; resume restores the optimizer state)')
+                    help='New CNN refinement/fusion layer LR (default: 1e-4; resume restores the optimizer state)')
 parser.add_argument('--num-workers', default=4, type=int)
 parser.add_argument('--lr', default=5e-6, type=float)
 parser.add_argument('--lr-scheduler', default='constant', choices=['constant', 'poly'])
@@ -174,10 +180,10 @@ def load_pretrained_backbone(model, path, logger):
 
 def load_model_weights(model, checkpoint, *, initialize=False):
     state = extract_model_state(checkpoint)
-    if (initialize and isinstance(model, DepthAnythingV2CNNRefinement)
+    if (initialize and isinstance(model, (DepthAnythingV2CNNRefinement, DepthAnythingV2CNNFusion))
             and height_model_class(state) is DepthAnythingV2):
         state.update({key: value for key, value in model.state_dict().items()
-                      if key.startswith('depth_head.cnn_refinement.')})
+                      if key.startswith(('depth_head.cnn_refinement.', 'depth_head.cnn_fusion.'))})
     model.load_state_dict(state, strict=True)
 
 
@@ -191,13 +197,19 @@ def build_optimizer(model, args):
         })
     groups.append({
         'params': [param for name, param in model.depth_head.named_parameters()
-                   if not name.startswith('cnn_refinement.')],
+                   if not name.startswith(('cnn_refinement.', 'cnn_fusion.'))],
         'lr': args.lr * 10.0,
         'name': 'depth_head',
     })
     if model.depth_head.cnn_refinement is not None:
         groups.append({'params': list(model.depth_head.cnn_refinement.parameters()),
                        'lr': args.cnn_lr, 'name': 'cnn_refinement'})
+    if model.depth_head.cnn_fusion is not None:
+        cnn = model.depth_head.cnn_fusion
+        groups.append({'params': list(cnn.encoder.parameters()),
+                       'lr': args.cnn_backbone_lr, 'name': 'cnn_backbone'})
+        groups.append({'params': list(cnn.projections.parameters()),
+                       'lr': args.cnn_lr, 'name': 'cnn_fusion'})
     if args.dataset == 'us3dwh' or args.mag_scale:
         params = list(model.scale_head.parameters())
         if args.dataset == 'us3dwh':
@@ -331,23 +343,44 @@ def main():
     saved_args = resume_checkpoint.get('args', {}) if resume_checkpoint is not None else {}
     saved_cnn = (resume_checkpoint is not None
                  and height_model_class(extract_model_state(resume_checkpoint)) is DepthAnythingV2CNNRefinement)
+    saved_fusion = (resume_checkpoint is not None
+                    and height_model_class(extract_model_state(resume_checkpoint)) is DepthAnythingV2CNNFusion)
+    if args.cnn_fusion is None:
+        args.cnn_fusion = saved_fusion
+    elif resume_checkpoint is not None and args.cnn_fusion != saved_fusion:
+        parser.error('--cnn-fusion must match the resumed checkpoint architecture')
     if args.cnn_refinement is None:
         args.cnn_refinement = saved_cnn
     elif resume_checkpoint is not None and args.cnn_refinement != saved_cnn:
         parser.error('--cnn-refinement must match the resumed checkpoint architecture')
-    if args.cnn_lr is not None and not args.cnn_refinement:
-        parser.error('--cnn-lr requires --cnn-refinement')
-    if saved_cnn:
+    if args.cnn_refinement and args.cnn_fusion:
+        parser.error('--cnn-refinement and --cnn-fusion are mutually exclusive')
+    if args.cnn_lr is not None and not (args.cnn_refinement or args.cnn_fusion):
+        parser.error('--cnn-lr requires --cnn-refinement or --cnn-fusion')
+    if saved_cnn or saved_fusion:
         if 'optimizer' not in resume_checkpoint:
-            parser.error('CNN refinement resume requires a checkpoint with an optimizer state')
+            parser.error('CNN resume requires a checkpoint with an optimizer state')
         saved_cnn_lr = saved_args.get('cnn_lr', 1e-4)
         if args.cnn_lr is not None and args.cnn_lr != saved_cnn_lr:
             parser.error('--cnn-lr must match the resumed checkpoint')
         args.cnn_lr = saved_cnn_lr
-    elif args.cnn_refinement and args.cnn_lr is None:
+    elif (args.cnn_refinement or args.cnn_fusion) and args.cnn_lr is None:
         args.cnn_lr = 1e-4
-    if args.cnn_refinement and (not math.isfinite(args.cnn_lr) or args.cnn_lr <= 0):
+    if (args.cnn_refinement or args.cnn_fusion) and (not math.isfinite(args.cnn_lr) or args.cnn_lr <= 0):
         parser.error('--cnn-lr must be finite and positive')
+    if args.cnn_backbone_lr is not None and not args.cnn_fusion:
+        parser.error('--cnn-backbone-lr requires --cnn-fusion')
+    if args.cnn_fusion:
+        saved_cnn_backbone_lr = saved_args.get('cnn_backbone_lr', 1e-5)
+        if saved_fusion and args.cnn_backbone_lr is not None and args.cnn_backbone_lr != saved_cnn_backbone_lr:
+            parser.error('--cnn-backbone-lr must match the resumed checkpoint')
+        if args.cnn_backbone_lr is None:
+            args.cnn_backbone_lr = saved_cnn_backbone_lr
+        if not math.isfinite(args.cnn_backbone_lr) or args.cnn_backbone_lr <= 0:
+            parser.error('--cnn-backbone-lr must be finite and positive')
+    if args.cnn_pretrained and (not args.cnn_fusion or args.resume):
+        parser.error('--cnn-pretrained requires initial --cnn-fusion training, without --resume')
+    args.cnn_pretrained_sha256 = saved_args.get('cnn_pretrained_sha256')
     for key in ('ussocom_root', 'geonrw_root', 'geonrw_dgm_root'):
         setattr(args, key, getattr(args, key) or saved_args.get(key))
     uses_geotiffs = bool(args.ussocom_root or args.geonrw_root)
@@ -398,8 +431,8 @@ def main():
         parser.error('--mag-scale must match the resumed checkpoint architecture')
     if args.mag_scale and (args.dataset != 'us3d' or args.height_loss != 'l1-agl'):
         parser.error('--mag-scale requires --dataset us3d --height-loss l1-agl')
-    if args.cnn_refinement and (args.mag_scale or args.dataset == 'us3dwh'):
-        parser.error('--cnn-refinement requires a height-only model')
+    if (args.cnn_refinement or args.cnn_fusion) and (args.mag_scale or args.dataset == 'us3dwh'):
+        parser.error('CNN refinement/fusion requires a height-only model')
     if args.mse_weight is None:
         args.mse_weight = saved_args.get('mse_weight', 0.05)
     if args.micro_batch_size is None:
@@ -505,10 +538,17 @@ def main():
             parser.error('--max-depth must match the checkpoint')
         args.height_activation = saved_activation
     else:
-        args.height_activation = args.height_activation or ('softplus' if args.cnn_refinement else 'sigmoid')
+        args.height_activation = args.height_activation or (
+            'softplus' if args.cnn_refinement or args.cnn_fusion else 'sigmoid')
     args.encoder = args.encoder or 'vitl'
-    if args.cnn_refinement and args.height_activation != 'softplus':
-        parser.error('--cnn-refinement requires Softplus height activation')
+    if (args.cnn_refinement or args.cnn_fusion) and args.height_activation != 'softplus':
+        parser.error('CNN refinement/fusion requires Softplus height activation')
+    full_fusion_weights = (weight_checkpoint is not None
+                           and height_model_class(extract_model_state(weight_checkpoint)) is DepthAnythingV2CNNFusion)
+    if args.cnn_fusion and not full_fusion_weights and not args.cnn_pretrained:
+        parser.error('Initial --cnn-fusion training requires --cnn-pretrained with local EdgeNeXt-S weights')
+    if full_fusion_weights and args.cnn_pretrained:
+        parser.error('A full CNN fusion checkpoint already contains EdgeNeXt weights; omit --cnn-pretrained')
     if args.zero_height_after_epochs is None:
         args.zero_height_after_epochs = saved_args.get('zero_height_after_epochs', 15 if use_validation else 0)
     if args.zero_height_after_epochs < 0:
@@ -595,6 +635,8 @@ def main():
         model_class = DepthAnythingV2withHeads
     elif args.cnn_refinement:
         model_class = DepthAnythingV2CNNRefinement
+    elif args.cnn_fusion:
+        model_class = DepthAnythingV2CNNFusion
     model = model_class(**{**MODEL_CONFIGS[args.encoder], 'max_depth': args.max_depth,
                            'height_activation': args.height_activation})
     set_attention_backend(model, args.attention_backend)
@@ -605,6 +647,11 @@ def main():
         load_model_weights(model, weight_checkpoint, initialize=bool(args.init_from))
         if rank == 0:
             logger.info('Loaded model from %s', args.resume or args.init_from)
+    if args.cnn_pretrained:
+        args.cnn_pretrained_sha256 = model.depth_head.cnn_fusion.load_pretrained(args.cnn_pretrained)
+        if rank == 0:
+            logger.info('Loaded pretrained EdgeNeXt-S from %s (SHA256 %s)',
+                        args.cnn_pretrained, args.cnn_pretrained_sha256)
     del init_checkpoint, weight_checkpoint
 
     freeze_structurally_unused_parameters(model)
@@ -653,7 +700,7 @@ def main():
             optimizer.load_state_dict(resume_checkpoint['optimizer'])
             if args.resume_lr is not None:
                 for group, lr in zip(optimizer.param_groups, configured_lrs):
-                    if group.get('name') != 'cnn_refinement':
+                    if not group.get('name', '').startswith('cnn_'):
                         group['lr'] = lr
             if args.resume_decoder_lr is not None:
                 decoder_group = next(group for group in optimizer.param_groups if group['name'] == 'depth_head')
@@ -763,7 +810,9 @@ def main():
         factor = (1 - cur_iter / max(total_iters, 1)) ** 0.9
         lr = args.lr * factor
         for group in optimizer.param_groups:
-            if group['name'] == 'cnn_refinement':
+            if group['name'] == 'cnn_backbone':
+                group['lr'] = args.cnn_backbone_lr * factor
+            elif group['name'] in ('cnn_refinement', 'cnn_fusion'):
                 group['lr'] = args.cnn_lr * factor
             else:
                 group['lr'] = lr if group['name'] == 'backbone' else lr * 10.0
