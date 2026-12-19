@@ -1,1 +1,2 @@
 metric_depth/run_cnn_fusion.sh text eol=lf
+metric_depth/run_crop_rmse_ablation.sh text eol=lf

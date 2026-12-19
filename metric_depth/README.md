@@ -1,5 +1,45 @@
 # Depth Anything V2 for Metric Depth Estimation
 
+## Loss ablation: mean per-crop RMSE
+
+Run `bash run_crop_rmse_ablation.sh` from `metric_depth` to submit control,
+A, B and C as four sequential Slurm jobs with `afterok` dependencies. Each job
+uses 8 A100s, 48 CPUs, global batch 64 and 8,000 updates with a fresh AdamW.
+The source is the current best Base EdgeNeXt-fusion checkpoint at
+`exp/cnn_fusion_fusion_21217948/best.pth`. Override `LOSS_ABLATION_SOURCE`
+or `LOSS_ABLATION_PYTHON` if needed. No new CNN weights need downloading.
+
+The launcher creates one fixed, model-only source snapshot and records the
+fold 5 split hashes in `exp/crop_rmse_ablation_<timestamp>_<pid>/manifest.json`.
+Every arm initializes the full model from that snapshot. Source weights and
+the original experiment are preserved. Each arm writes `experiment.json`,
+`latest.pth` and `best.pth` to its own subdirectory; logs go to `logs/`.
+
+| Arm | Objective |
+|---|---|
+| control | L1 + lambda * AGL |
+| a | L1 + 2 * lambda * AGL |
+| b | L1 + mean per-crop RMSE |
+| c | L1 + lambda * AGL + mean per-crop RMSE |
+
+`lambda` is read from the source checkpoint (currently 3.43970695381027).
+The RMSE coefficient is 1. DINO/DPT/EdgeNeXt/projection learning rates remain
+5e-7 / 5e-6 / 1e-5 / 1e-4. Crop size, sampling, augmentation and validation are
+identical across arms. Compare `latest.pth` at equal updates, with the frozen
+source as a baseline; best checkpoints are reported separately.
+
+CLI loss names are `l1-rmse` and `l1-agl-rmse`, with `--rmse-weight` defaulting
+to 1 for these modes. L1 retains global valid-pixel normalization. RMSE is
+computed separately per crop using only valid pixels, then averaged over
+nonempty crops across all GPUs. It is not the square root of the pooled MSE.
+Batch normalizers are shared across microbatches. Empty crops contribute zero;
+perfect crops have zero loss and finite zero gradients. Resume restores the
+loss type and coefficient. MAG/scale and auxiliary datasets are excluded.
+
+This changes the training surrogate, not validation. Mean crop RMSE is not
+identical to mean full-image RMSE, especially with height-targeted sampling.
+The full-image fold 5 protocol remains unchanged.
+
 ## Monocular DPT feature fusion
 
 `--cnn-fusion` adds an EdgeNeXt-S USI feature pyramid to the four DPT decoder

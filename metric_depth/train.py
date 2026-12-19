@@ -30,7 +30,9 @@ from depth_anything_v2.dpt import (
 from depth_anything_v2.dinov2_layers.attention import set_attention_backend
 from prepare_agl_city_stats import us3d_city, validate_agl_city_stats
 from util.dist_helper import setup_distributed
-from util.loss import BerHuLoss, HeightLoss, L1AGLLoss, L1AGLMagScaleLoss, L1MSELoss
+from util.loss import (
+    BerHuLoss, HeightLoss, L1AGLLoss, L1AGLMagScaleLoss, L1AGLCropRMSELoss, L1CropRMSELoss, L1MSELoss,
+)
 from util.inference import predict_height_tiled
 from util.metric import METRIC_NAMES, eval_depth
 from util.utils import depth_to_colormap, init_log
@@ -77,8 +79,10 @@ parser.add_argument('--reset-best', action='store_true', help='Track best valida
 parser.add_argument('--bs', default=2, type=int)
 parser.add_argument('--micro-batch-size', type=int,
                     help='Images per forward pass; --bs remains the effective per-GPU optimizer batch')
-parser.add_argument('--height-loss', choices=['berhu', 'l1-mse', 'l1-agl'],
+parser.add_argument('--height-loss', choices=['berhu', 'l1-mse', 'l1-agl', 'l1-rmse', 'l1-agl-rmse'],
                     help='US3D height loss; fresh/legacy runs use berhu, resume inherits the saved loss')
+parser.add_argument('--rmse-weight', type=float,
+                    help='Mean per-valid-crop RMSE weight for l1-rmse/l1-agl-rmse (default: 1)')
 parser.add_argument('--mse-weight', type=float,
                     help='Squared-error coefficient for l1-mse (default: 0.05; resume inherits it)')
 parser.add_argument('--agl-city-stats',
@@ -133,7 +137,9 @@ MODEL_CONFIGS = {
     'vitg': {'encoder': 'vitg', 'features': 384, 'out_channels': [1536, 1536, 1536, 1536]},
 }
 
-ACCUMULATING_HEIGHT_LOSSES = {'l1-mse', 'l1-agl'}
+AGL_HEIGHT_LOSSES = {'l1-agl', 'l1-agl-rmse'}
+CROP_RMSE_HEIGHT_LOSSES = {'l1-rmse', 'l1-agl-rmse'}
+ACCUMULATING_HEIGHT_LOSSES = {'l1-mse'} | AGL_HEIGHT_LOSSES | CROP_RMSE_HEIGHT_LOSSES
 
 
 def seed_everything(seed):
@@ -424,6 +430,15 @@ def main():
         if args.lr_scheduler != 'constant' or args.train_steps is None:
             parser.error('--resume-decoder-lr requires --lr-scheduler constant and --train-steps')
     args.height_loss = args.height_loss or saved_args.get('height_loss', 'berhu')
+    if args.height_loss in CROP_RMSE_HEIGHT_LOSSES:
+        if args.rmse_weight is None:
+            args.rmse_weight = saved_args.get('rmse_weight')
+        if args.rmse_weight is None:
+            args.rmse_weight = 1.0
+        if not math.isfinite(args.rmse_weight) or args.rmse_weight < 0:
+            parser.error('--rmse-weight must be finite and nonnegative')
+    elif args.rmse_weight is not None:
+        parser.error('--rmse-weight requires --height-loss l1-rmse or l1-agl-rmse')
     saved_mag_scale = saved_args.get('mag_scale', False)
     if args.mag_scale is None:
         args.mag_scale = saved_mag_scale
@@ -442,10 +457,10 @@ def main():
     if args.bs < 1 or args.micro_batch_size < 1 or args.bs % args.micro_batch_size:
         parser.error('--bs must be positive and divisible by --micro-batch-size')
     if (args.dataset != 'us3d' or uses_geotiffs) and args.height_loss != 'berhu':
-        parser.error('--height-loss l1-mse and l1-agl require training on US3D only')
+        parser.error('Non-BerHu height losses require training on US3D only')
     if args.micro_batch_size != args.bs and args.height_loss not in ACCUMULATING_HEIGHT_LOSSES:
-        parser.error('Gradient accumulation requires --height-loss l1-mse or l1-agl')
-    if args.height_loss == 'l1-agl':
+        parser.error('Gradient accumulation requires an L1-based height loss')
+    if args.height_loss in AGL_HEIGHT_LOSSES:
         try:
             if args.agl_city_stats is not None:
                 city_stats = json.loads(Path(args.agl_city_stats).read_text(encoding='utf-8'))
@@ -472,7 +487,7 @@ def main():
             parser.error('--agl-height-weights must be finite and positive')
     elif (args.agl_city_stats is not None or args.agl_weight is not None
           or args.agl_focal or args.agl_height_weights is not None):
-        parser.error('AGL parameters require --height-loss l1-agl')
+        parser.error('AGL parameters require --height-loss l1-agl or l1-agl-rmse')
     args.attention_backend = args.attention_backend or saved_args.get('attention_backend', 'manual')
     if args.sampling_mode is None:
         args.sampling_mode = saved_args.get(
@@ -673,7 +688,9 @@ def main():
         ).to(device)
     elif args.height_loss == 'l1-mse':
         criterion = L1MSELoss(mse_weight=args.mse_weight).to(device)
-    elif args.height_loss == 'l1-agl':
+    elif args.height_loss == 'l1-rmse':
+        criterion = L1CropRMSELoss(rmse_weight=args.rmse_weight).to(device)
+    elif args.height_loss in AGL_HEIGHT_LOSSES:
         cities = args.agl_city_stats['cities']
         city_indices = {city: i for i, city in enumerate(sorted(cities))}
         loss_kwargs = {
@@ -686,6 +703,8 @@ def main():
             criterion = L1AGLMagScaleLoss(
                 **loss_kwargs, mag_city_means=[cities[city]['mag_mean_px'] for city in city_indices],
             ).to(device)
+        elif args.height_loss == 'l1-agl-rmse':
+            criterion = L1AGLCropRMSELoss(**loss_kwargs, rmse_weight=args.rmse_weight).to(device)
         else:
             criterion = L1AGLLoss(**loss_kwargs).to(device)
     else:
@@ -725,16 +744,20 @@ def main():
             'sampling_mode': saved_args.get('sampling_mode', 'resize'),
             'img_size': saved_args.get('img_size', 518),
         })
-        agl_config_changed = args.height_loss == 'l1-agl' and (
+        agl_config_changed = args.height_loss in AGL_HEIGHT_LOSSES and (
             saved_args.get('height_loss') != args.height_loss
             or saved_args.get('agl_weight') != args.agl_weight
             or saved_args.get('agl_focal', False) != args.agl_focal
             or tuple(saved_args.get('agl_height_weights') or (1.0, 1.0, 1.0)) != args.agl_height_weights
             or saved_args.get('agl_city_stats') != args.agl_city_stats
         )
-        if agl_config_changed:
+        rmse_config_changed = (
+            args.height_loss in CROP_RMSE_HEIGHT_LOSSES or saved_args.get('height_loss') in CROP_RMSE_HEIGHT_LOSSES
+        ) and (args.height_loss != saved_args.get('height_loss')
+               or args.rmse_weight != saved_args.get('rmse_weight'))
+        if agl_config_changed or rmse_config_changed:
             if rank == 0:
-                logger.info('Tracking best RMSE from the first epoch with this AGL configuration')
+                logger.info('Tracking best RMSE from the first epoch with this loss configuration')
         elif saved_validation_inference != validation_inference:
             if rank == 0:
                 logger.info('Resetting best RMSE because validation inference changed: %s -> %s',
@@ -789,7 +812,7 @@ def main():
         if args.dataset == 'us3d' and args.height_loss == 'l1-mse':
             logger.info('Height loss: mean(abs(error) + %.6g * error^2), normalized over global valid pixels',
                         args.mse_weight)
-        elif args.height_loss == 'l1-agl':
+        elif args.height_loss in AGL_HEIGHT_LOSSES:
             agl_numerator = 'city focal SSE' if args.agl_focal else 'city SSE'
             logger.info('Height loss: global L1 + %.6g * mean(%s / city target SSE)', args.agl_weight, agl_numerator)
             logger.info('AGL GT-height weights: %s; normalized to mean 1 per global-batch city',
@@ -799,8 +822,13 @@ def main():
             if args.mag_scale:
                 logger.info('Auxiliary loss: mean(city MAG SSE / city target MAG SSE) + %.6g * scale MSE',
                             criterion.scale_weight)
+        elif args.height_loss == 'l1-rmse':
+            logger.info('Height loss: global valid-pixel L1 + %.6g * global mean per-valid-crop RMSE',
+                        args.rmse_weight)
         elif args.dataset != 'us3dwh':
             logger.info('BerHu uses a shared global threshold and valid-pixel mean across GPUs.')
+        if args.height_loss == 'l1-agl-rmse':
+            logger.info('Additional loss: %.6g * global mean per-valid-crop RMSE', args.rmse_weight)
 
     total_iters = args.epochs * len(trainloader)
 
@@ -852,7 +880,7 @@ def main():
 
             loss_parts = None
             if args.height_loss in ACCUMULATING_HEIGHT_LOSSES:
-                if args.height_loss == 'l1-agl':
+                if args.height_loss in AGL_HEIGHT_LOSSES:
                     batch_cities = torch.tensor(
                         [city_indices[us3d_city(path)] for path in sample['image_path']], device=device
                     )
@@ -862,6 +890,8 @@ def main():
                         mag = depth * scale[:, None, None]
                         aux_targets = (mag, scale)
                     normalizers = criterion.batch_normalizers(depth, train_mask, batch_cities, *aux_targets)
+                elif args.height_loss == 'l1-rmse':
+                    normalizers = criterion.batch_normalizers(depth, train_mask)
                 else:
                     global_valid_count = train_mask.sum()
                     if world_size > 1:
@@ -873,11 +903,13 @@ def main():
                     context = model.no_sync() if world_size > 1 and end < img.shape[0] else nullcontext()
                     with context:
                         outputs = model(img[micro])
-                        if args.height_loss == 'l1-agl':
+                        if args.height_loss in AGL_HEIGHT_LOSSES:
                             micro_loss = criterion(
                                 outputs, depth[micro], train_mask[micro], batch_cities[micro], normalizers,
                                 *(target[micro] for target in aux_targets),
                             )
+                        elif args.height_loss == 'l1-rmse':
+                            micro_loss = criterion(outputs, depth[micro], train_mask[micro], normalizers)
                         else:
                             micro_loss = criterion(outputs, depth[micro], train_mask[micro], global_valid_count)
                         if not torch.isfinite(micro_loss):

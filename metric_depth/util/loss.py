@@ -195,6 +195,77 @@ class L1AGLLoss(nn.Module):
         return backward_loss + (global_loss - backward_loss.detach())
 
 
+def crop_rmse_sum(pred, target, valid_mask):
+    """Sum per-crop RMSE values; an empty crop contributes zero and has zero gradient."""
+    if pred.ndim != 3 or pred.shape != target.shape or pred.shape != valid_mask.shape:
+        raise ValueError('Crop RMSE expects matching [batch, height, width] tensors')
+    valid_mask = valid_mask.bool()
+    error = (pred - target).masked_fill(~valid_mask, 0)
+    dtype = torch.float64 if error.dtype == torch.float64 else torch.float32
+    error = error.to(dtype)
+    counts = valid_mask.flatten(1).sum(dim=1).clamp_min(1).to(dtype)
+    # vector_norm is exact RMSE here and has a finite zero gradient at perfect predictions.
+    return (torch.linalg.vector_norm(error.flatten(1), dim=1) / counts.sqrt()).sum()
+
+
+class L1CropRMSELoss(nn.Module):
+    def __init__(self, rmse_weight=1.0, sync_distributed=True):
+        super().__init__()
+        if not math.isfinite(rmse_weight) or rmse_weight < 0:
+            raise ValueError('rmse_weight must be finite and nonnegative')
+        self.rmse_weight = rmse_weight
+        self.sync_distributed = sync_distributed
+
+    def _world_size(self):
+        if self.sync_distributed and dist.is_available() and dist.is_initialized():
+            return dist.get_world_size()
+        return 1
+
+    @torch.no_grad()
+    def batch_normalizers(self, target, valid_mask):
+        valid_mask = valid_mask.bool()
+        totals = torch.stack((valid_mask.sum(), valid_mask.flatten(1).any(dim=1).sum()))
+        if self._world_size() > 1:
+            dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+        return totals.clamp_min(1)
+
+    def forward(self, pred, target, valid_mask, normalizers):
+        pixel_count, crop_count = normalizers
+        error = (pred - target).masked_fill(~valid_mask.bool(), 0)
+        dtype = torch.float64 if error.dtype == torch.float64 else torch.float32
+        local_loss = error.abs().sum(dtype=dtype) / pixel_count.to(dtype)
+        local_loss = local_loss + self.rmse_weight * crop_rmse_sum(pred, target, valid_mask) / crop_count
+        world_size = self._world_size()
+        if world_size == 1:
+            return local_loss
+        global_loss = local_loss.detach().clone()
+        dist.all_reduce(global_loss, op=dist.ReduceOp.SUM)
+        backward_loss = local_loss * world_size
+        return backward_loss + (global_loss - backward_loss.detach())
+
+
+class L1AGLCropRMSELoss(L1AGLLoss):
+    def __init__(self, *args, rmse_weight=1.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not math.isfinite(rmse_weight) or rmse_weight < 0:
+            raise ValueError('rmse_weight must be finite and nonnegative')
+        self.rmse_weight = rmse_weight
+
+    @torch.no_grad()
+    def batch_normalizers(self, target, valid_mask, city_indices):
+        agl = super().batch_normalizers(target, valid_mask, city_indices)
+        crop_count = valid_mask.bool().flatten(1).any(dim=1).sum()
+        if self._world_size() > 1:
+            dist.all_reduce(crop_count, op=dist.ReduceOp.SUM)
+        return agl, crop_count.clamp_min(1)
+
+    def forward(self, pred, target, valid_mask, city_indices, normalizers):
+        agl_normalizers, crop_count = normalizers
+        local_loss = self._local_loss(pred, target, valid_mask, city_indices, agl_normalizers)
+        local_loss = local_loss + self.rmse_weight * crop_rmse_sum(pred, target, valid_mask) / crop_count
+        return self._distributed_loss(local_loss)
+
+
 class L1AGLMagScaleLoss(L1AGLLoss):
     scale_weight = 20.0
 
